@@ -1194,7 +1194,19 @@ class DownloaderApp:
                             "Update now? The app will close, update itself and reopen in a few seconds."):
                         self._install_app_update(rel)
                 elif kind == "app_update_ready":
-                    self.root.after(300, self.root.destroy)
+                    # Quit right away so the updater can swap the app - don't wait for the
+                    # torrent engine to finish saying goodbye to trackers.
+                    def _quit_now():
+                        try:
+                            if getattr(self, "torrents", None) and self.torrents.engine:
+                                self.torrents.engine.save()
+                        except Exception:  # noqa: BLE001
+                            pass
+                        try:
+                            self.root.destroy()
+                        finally:
+                            os._exit(0)
+                    self.root.after(300, _quit_now)
                 elif kind == "update_done":
                     self.status_var.set(msg[1])
                     self._log(msg[1])
@@ -1227,6 +1239,19 @@ class DownloaderApp:
 
 
 def main():
+    if "--update-now" in sys.argv:          # used by the build's end-to-end update test
+        import app_update
+        rel = app_update.check()
+        if not rel:
+            print("update test: no newer version found")
+            sys.exit(2)
+        print(f"update test: installed build {app_update.build_info().get('build')} -> "
+              f"downloading build {rel['build']}")
+        new_app = app_update.download_and_verify(rel)
+        print("update test: downloaded and verified", new_app)
+        app_update.install_and_relaunch(new_app)
+        print("update test: handed off to the swap helper; quitting")
+        os._exit(0)
     if "--selftest" in sys.argv:            # used by the build to check bundling
         from torrent_tab import selftest
         print(f"video engine: yt-dlp {engine_version()} ({ENGINE_SOURCE}); ffmpeg: {find_ffmpeg()}")

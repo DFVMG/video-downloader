@@ -136,3 +136,42 @@ jobs:
             You only need to do this once.
 
             Works on Intel and Apple Silicon Macs (on Apple Silicon, macOS may offer to install Rosetta the first time - click Install). ffmpeg is built in, and the download engine updates itself.
+
+      - name: End-to-end test of the app's update button
+        run: |
+          set -euo pipefail
+          sleep 20   # let GitHub's release listing catch up
+          TEST="$RUNNER_TEMP/Applications"
+          mkdir -p "$TEST"
+          APP="$TEST/Video Downloader.app"
+          ditto "dist/Video Downloader.app" "$APP"
+          # Pretend this copy is an old version (build 0), then re-sign it
+          BI="$(find "$APP" -name build_info.json -type f | head -1)"
+          echo '{"build": 0, "repo": "${{ github.repository }}"}' > "$BI"
+          codesign --force --deep --sign - "$APP"
+          echo "Before: $(cat "$BI")"
+
+          # Same code path as the button: check -> download -> verify -> swap -> reopen
+          "$APP/Contents/MacOS/Video Downloader" --update-now
+
+          for i in $(seq 1 60); do
+            BI="$(find "$APP" -name build_info.json -type f 2>/dev/null | head -1)"
+            if [ -n "$BI" ] && ! grep -q '"build": 0' "$BI"; then break; fi
+            sleep 2
+          done
+          echo "After:  $(cat "$BI")"
+          grep -q '"build": 0' "$BI" && { echo "FAILED: the app was not replaced"; exit 1; }
+
+          codesign --verify --deep --strict "$APP" && echo "Signature intact"
+          if xattr -p com.apple.quarantine "$APP" >/dev/null 2>&1; then
+            echo "FAILED: updated app is quarantined (would show the security prompt)"; exit 1
+          fi
+          echo "Not quarantined - opens without the Privacy & Security step"
+
+          sleep 8
+          if pgrep -f "$APP/Contents/MacOS/Video Downloader" >/dev/null; then
+            echo "Updated app reopened and is running"
+          else
+            echo "FAILED: the updated app did not reopen"; exit 1
+          fi
+          pkill -f "$APP/Contents/MacOS/Video Downloader" || true
