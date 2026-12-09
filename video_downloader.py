@@ -119,6 +119,32 @@ def update_engine(force: bool = False) -> tuple[bool, str]:
     return True, f"Download engine updated to {latest} - reopen the app to use it."
 
 
+SETTINGS_PATH = os.path.join(APP_SUPPORT, "settings.json")
+
+
+def load_setting(key: str, default):
+    try:
+        with open(SETTINGS_PATH) as f:
+            return json.load(f).get(key, default)
+    except (OSError, ValueError):
+        return default
+
+
+def save_setting(key: str, value):
+    try:
+        try:
+            with open(SETTINGS_PATH) as f:
+                data = json.load(f)
+        except (OSError, ValueError):
+            data = {}
+        data[key] = value
+        os.makedirs(APP_SUPPORT, exist_ok=True)
+        with open(SETTINGS_PATH, "w") as f:
+            json.dump(data, f)
+    except OSError:
+        pass
+
+
 def should_auto_check() -> bool:
     try:
         return time.time() - os.path.getmtime(LAST_CHECK_PATH) > 20 * 3600
@@ -196,6 +222,132 @@ class FriendlyError(Exception):
     """An error with a message meant for the user."""
 
 
+# --- "Always MP4": make every video play in QuickTime / iPhone / TV ----------
+MP4_VIDEO_OK = {"h264", "hevc"}            # codecs Apple players handle in MP4
+MP4_AUDIO_OK = {"aac", "mp3", "alac", "ac3", "eac3"}
+HDR_TRANSFERS = {"smpte2084", "arib-std-b67"}
+
+
+def probe_media(ffprobe: str, path: str) -> dict:
+    import subprocess
+    out = subprocess.run(
+        [ffprobe, "-v", "error", "-show_entries",
+         "stream=codec_type,codec_name,height,color_transfer:format=duration",
+         "-of", "json", path],
+        capture_output=True, text=True, timeout=60)
+    data = json.loads(out.stdout or "{}")
+    info = {"vcodec": None, "acodec": None, "height": 0, "hdr": False,
+            "duration": float((data.get("format") or {}).get("duration") or 0)}
+    for s in data.get("streams", []):
+        if s.get("codec_type") == "video" and info["vcodec"] is None:
+            info["vcodec"] = s.get("codec_name")
+            info["height"] = int(s.get("height") or 0)
+            info["hdr"] = s.get("color_transfer") in HDR_TRANSFERS
+        elif s.get("codec_type") == "audio" and info["acodec"] is None:
+            info["acodec"] = s.get("codec_name")
+    return info
+
+
+def _video_bitrate(height: int, hevc: bool) -> str:
+    table = [(480, 2.5), (720, 5), (1080, 8), (1440, 16), (2160, 35), (99999, 60)]
+    mbps = next(m for h, m in table if height <= h)
+    return f"{mbps * (0.7 if hevc else 1):.1f}M"
+
+
+def convert_to_mp4(ffmpeg: str, path: str, on_progress=None, is_cancelled=None) -> str:
+    """Return the path of a QuickTime-friendly MP4 for `path`.
+    Copies streams when they're already compatible (instant, lossless);
+    otherwise re-encodes with the Mac's hardware encoder."""
+    import subprocess
+    ffprobe = os.path.join(os.path.dirname(ffmpeg), "ffprobe")
+    if not os.path.exists(ffprobe):
+        ffprobe = shutil.which("ffprobe") or ffprobe
+    m = probe_media(ffprobe, path)
+    if m["vcodec"] is None:                      # audio-only or unreadable: leave it
+        return path
+
+    v_ok = m["vcodec"] in MP4_VIDEO_OK
+    a_ok = m["acodec"] is None or m["acodec"] in MP4_AUDIO_OK
+    if path.lower().endswith(".mp4") and v_ok and a_ok and m["vcodec"] != "hevc":
+        return path                              # already perfect
+
+    base = os.path.splitext(path)[0]
+    out = base + (".converted.mp4" if path.lower().endswith(".mp4") else ".mp4")
+    use_hevc = m["height"] > 1080 or m["hdr"]
+
+    def build(encoder: str) -> list[str]:
+        cmd = [ffmpeg, "-y", "-hide_banner", "-loglevel", "error", "-nostats",
+               "-progress", "pipe:1", "-i", path, "-map", "0:v:0", "-map", "0:a:0?"]
+        if v_ok:
+            cmd += ["-c:v", "copy"]
+            if m["vcodec"] == "hevc":
+                cmd += ["-tag:v", "hvc1"]        # needed for QuickTime to play HEVC
+        elif encoder == "hw":
+            if use_hevc:
+                cmd += ["-c:v", "hevc_videotoolbox", "-tag:v", "hvc1",
+                        "-b:v", _video_bitrate(m["height"], True)]
+                if m["hdr"]:
+                    cmd += ["-pix_fmt", "p010le", "-profile:v", "main10"]
+            else:
+                cmd += ["-c:v", "h264_videotoolbox", "-b:v", _video_bitrate(m["height"], False)]
+        else:                                    # software fallback
+            cmd += ["-c:v", "libx264", "-preset", "veryfast", "-crf", "20", "-pix_fmt", "yuv420p"]
+        cmd += ["-c:a", "copy"] if a_ok else ["-c:a", "aac", "-b:a", "192k"]
+        cmd += ["-movflags", "+faststart", out]
+        return cmd
+
+    attempts = ["hw", "sw"] if not v_ok else ["copy"]
+    last_err = ""
+    for enc in attempts:
+        proc = subprocess.Popen(build(enc), stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                                text=True)
+        for line in proc.stdout:  # type: ignore[union-attr]
+            if is_cancelled and is_cancelled():
+                proc.kill()
+                break
+            if line.startswith("out_time_us=") and m["duration"] and on_progress:
+                try:
+                    secs = int(line.split("=", 1)[1]) / 1e6
+                    on_progress(min(100.0, secs / m["duration"] * 100), enc != "copy" and not v_ok)
+                except ValueError:
+                    pass
+        proc.wait()
+        if is_cancelled and is_cancelled():
+            if os.path.exists(out):
+                os.remove(out)
+            raise yt_dlp.utils.DownloadCancelled("Cancelled by user")
+        if proc.returncode == 0 and os.path.exists(out) and os.path.getsize(out) > 0:
+            if out.endswith(".converted.mp4"):
+                os.replace(out, path)
+                return path
+            return out
+        last_err = (proc.stderr.read() if proc.stderr else "")[-300:]
+        if os.path.exists(out):
+            os.remove(out)
+    raise RuntimeError(f"Couldn't convert to MP4: {last_err.strip() or 'ffmpeg failed'}")
+
+
+def make_mp4_postprocessor(app):
+    """A yt-dlp post-processor that runs convert_to_mp4 on each finished video."""
+    class AlwaysMP4(yt_dlp.postprocessor.PostProcessor):
+        def run(self, info):
+            path = info.get("filepath")
+            if not path or not os.path.exists(path):
+                return [], info
+
+            def progress(pct, encoding):
+                verb = "Converting to MP4" if encoding else "Packaging as MP4"
+                app.msg_queue.put(("progress", pct, f"{verb}… {pct:5.1f}%", ""))
+
+            new = convert_to_mp4(app.ffmpeg_path, path, progress, lambda: app.cancel_requested)
+            if new != path:
+                info["filepath"], info["ext"] = new, "mp4"
+                app.msg_queue.put(("log", f"   saved as MP4: {os.path.basename(new)}"))
+                return [path], info               # yt-dlp deletes the original
+            return [], info
+    return AlwaysMP4(None)
+
+
 class DownloaderApp:
     def __init__(self, root: tk.Tk):
         self.root = root
@@ -253,9 +405,22 @@ class DownloaderApp:
                                         values=list(QUALITY_CHOICES.keys()), width=32)
         self.quality_box.grid(row=2, column=1, sticky="w", **pad)
 
-        ttk.Label(frm, text="Use sign-in from:").grid(row=3, column=0, sticky="w", **pad)
+        ttk.Label(frm, text="Video file:").grid(row=3, column=0, sticky="w", **pad)
+        cont_frame = ttk.Frame(frm)
+        cont_frame.grid(row=3, column=1, columnspan=3, sticky="w", **pad)
+        self.container_var = tk.StringVar(value=load_setting("container", "mp4"))
+        self.container_radios = [
+            ttk.Radiobutton(cont_frame, text="MP4 - plays on Mac, iPhone & TV", value="mp4",
+                            variable=self.container_var, command=self._save_container),
+            ttk.Radiobutton(cont_frame, text="MKV - original quality, play in VLC/IINA",
+                            value="mkv", variable=self.container_var, command=self._save_container),
+        ]
+        self.container_radios[0].pack(side="left")
+        self.container_radios[1].pack(side="left", padx=16)
+
+        ttk.Label(frm, text="Use sign-in from:").grid(row=4, column=0, sticky="w", **pad)
         signin = ttk.Frame(frm)
-        signin.grid(row=3, column=1, columnspan=3, sticky="w", **pad)
+        signin.grid(row=4, column=1, columnspan=3, sticky="w", **pad)
         self.browser_var = tk.StringVar(value="Don't use")
         ttk.Combobox(signin, textvariable=self.browser_var, state="readonly",
                      values=list(BROWSERS.keys()), width=14).pack(side="left")
@@ -263,7 +428,7 @@ class DownloaderApp:
                   foreground="#666").pack(side="left")
 
         opts_frame = ttk.Frame(frm)
-        opts_frame.grid(row=4, column=1, columnspan=3, sticky="w", **pad)
+        opts_frame.grid(row=5, column=1, columnspan=3, sticky="w", **pad)
         self.playlist_var = tk.BooleanVar(value=False)
         ttk.Checkbutton(opts_frame, text="Whole playlist",
                         variable=self.playlist_var).pack(side="left")
@@ -275,13 +440,13 @@ class DownloaderApp:
                     textvariable=self.search_count_var).pack(side="left")
         ttk.Label(opts_frame, text="results").pack(side="left", padx=4)
 
-        ttk.Label(frm, text="Save to:").grid(row=5, column=0, sticky="w", **pad)
+        ttk.Label(frm, text="Save to:").grid(row=6, column=0, sticky="w", **pad)
         self.folder_var = tk.StringVar(value=DEFAULT_FOLDER)
-        ttk.Entry(frm, textvariable=self.folder_var).grid(row=5, column=1, columnspan=2, sticky="ew", **pad)
-        ttk.Button(frm, text="Browse…", command=self._browse).grid(row=5, column=3, **pad)
+        ttk.Entry(frm, textvariable=self.folder_var).grid(row=6, column=1, columnspan=2, sticky="ew", **pad)
+        ttk.Button(frm, text="Browse…", command=self._browse).grid(row=6, column=3, **pad)
 
         btns = ttk.Frame(frm)
-        btns.grid(row=6, column=0, columnspan=4, sticky="ew", **pad)
+        btns.grid(row=7, column=0, columnspan=4, sticky="ew", **pad)
         self.download_btn = ttk.Button(btns, text="Download", command=self._start)
         self.download_btn.pack(side="left")
         self.cancel_btn = ttk.Button(btns, text="Cancel", command=self._cancel, state="disabled")
@@ -291,13 +456,13 @@ class DownloaderApp:
         self.update_btn.pack(side="right", padx=8)
 
         self.progress = ttk.Progressbar(frm, mode="determinate", maximum=100)
-        self.progress.grid(row=7, column=0, columnspan=4, sticky="ew", **pad)
+        self.progress.grid(row=8, column=0, columnspan=4, sticky="ew", **pad)
         self.status_var = tk.StringVar(value="Ready")
-        ttk.Label(frm, textvariable=self.status_var).grid(row=8, column=0, columnspan=4, sticky="w", padx=10)
+        ttk.Label(frm, textvariable=self.status_var).grid(row=9, column=0, columnspan=4, sticky="w", padx=10)
 
         log_frame = ttk.Frame(frm)
-        log_frame.grid(row=9, column=0, columnspan=4, sticky="nsew", **pad)
-        frm.rowconfigure(9, weight=1)
+        log_frame.grid(row=10, column=0, columnspan=4, sticky="nsew", **pad)
+        frm.rowconfigure(10, weight=1)
         self.log = tk.Text(log_frame, height=8, wrap="word", state="disabled")
         sb = ttk.Scrollbar(log_frame, command=self.log.yview)
         self.log.configure(yscrollcommand=sb.set)
@@ -307,7 +472,20 @@ class DownloaderApp:
         self.root.bind("<Return>", lambda e: self._start())
 
     def _on_mode(self):
-        self.quality_box.config(state="disabled" if self.mode_var.get() == "audio" else "readonly")
+        audio = self.mode_var.get() == "audio"
+        self.quality_box.config(state="disabled" if audio else "readonly")
+        for rb in self.container_radios:
+            rb.config(state="disabled" if audio else "normal")
+
+    def _save_container(self):
+        save_setting("container", self.container_var.get())
+
+    def _ydl(self, opts: dict):
+        """YoutubeDL for a download, with the 'Always MP4' step added when chosen."""
+        ydl = yt_dlp.YoutubeDL(opts)
+        if opts.get("_want_mp4"):
+            ydl.add_post_processor(make_mp4_postprocessor(self), when="post_process")
+        return ydl
 
     def _paste(self):
         try:
@@ -370,20 +548,30 @@ class DownloaderApp:
                 }]
             else:
                 opts["format"] = "bestaudio[ext=m4a]/bestaudio/best"
-        elif height == MAX:
-            opts["format_sort"] = ["res", "fps", "hdr:12", "br"]
-            if self.has_ffmpeg:
-                opts["format"] = "bv*+ba/b"
-                opts["merge_output_format"] = "mp4/mkv"
-            else:
-                opts["format"] = "b"
         else:
-            h = f"[height<={height}]" if height else ""
-            if self.has_ffmpeg:
-                opts["format"] = f"bv*{h}[ext=mp4]+ba[ext=m4a]/bv*{h}+ba/b{h}/b"
-                opts["merge_output_format"] = "mp4"
+            container = self.container_var.get()
+            if height == MAX:
+                sort = ["res", "fps", "hdr:12"]
+                if container == "mp4":
+                    # Same resolution: prefer streams that need no conversion
+                    sort += ["vcodec:h264", "acodec:aac"]
+                opts["format_sort"] = sort + ["br"]
+                opts["format"] = "bv*+ba/b" if self.has_ffmpeg else "b"
             else:
-                opts["format"] = f"b{h}[ext=mp4]/b{h}/b"
+                h = f"[height<={height}]" if height else ""
+                if self.has_ffmpeg:
+                    opts["format"] = f"bv*{h}[ext=mp4]+ba[ext=m4a]/bv*{h}+ba/b{h}/b"
+                else:
+                    opts["format"] = f"b{h}[ext=mp4]/b{h}/b"
+
+            if self.has_ffmpeg:
+                if container == "mkv":
+                    opts["merge_output_format"] = "mkv"
+                    opts["postprocessors"] = [{"key": "FFmpegVideoRemuxer",
+                                               "preferedformat": "mkv"}]
+                else:
+                    opts["merge_output_format"] = "mp4/mkv"
+                    opts["_want_mp4"] = True     # convert anything that isn't Apple-friendly
         return opts
 
     # ---------- Start / run ----------
@@ -468,7 +656,7 @@ class DownloaderApp:
                 url = self._normalize_link(url)
 
             try:
-                with yt_dlp.YoutubeDL(opts) as ydl:
+                with self._ydl(opts) as ydl:
                     ydl.download([url])
             except yt_dlp.utils.DownloadError as e:
                 if self.cancel_requested:
@@ -565,7 +753,7 @@ class DownloaderApp:
                 "noplaylist": True,
             }
             try:
-                with yt_dlp.YoutubeDL(s_opts) as ydl:
+                with self._ydl(s_opts) as ydl:
                     ydl.download([stream])
                 return
             except yt_dlp.utils.DownloadError as e:
@@ -581,7 +769,7 @@ class DownloaderApp:
             self.msg_queue.put(("log", f"   Trying embedded player: {frame[:90]}"))
             f_opts = {**opts, "http_headers": {"Referer": page_url}, "noplaylist": True}
             try:
-                with yt_dlp.YoutubeDL(f_opts) as ydl:
+                with self._ydl(f_opts) as ydl:
                     ydl.download([frame])
                 return
             except yt_dlp.utils.DownloadError as e:

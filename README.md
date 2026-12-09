@@ -7,6 +7,7 @@ A standalone Mac app: paste a link, pick video or MP3, click Download.
 - "Use sign-in from" your browser for sites you're logged in to
 - Search by name and automatically pick the highest-quality upload
 - Up to 4K/8K/HDR; ffmpeg built in
+- **Video file** toggle: **MP4** (plays in QuickTime, Photos, iPhone, TVs; converts with the Mac's hardware encoder only when needed) or **MKV** (keeps the original streams untouched; play in VLC or IINA)
 - The download engine (yt-dlp) updates itself; there's also an **Update engine** button
 
 ## Get the app
