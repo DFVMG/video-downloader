@@ -15,7 +15,9 @@ concurrency:
 
 jobs:
   build:
-    runs-on: macos-latest   # Apple Silicon
+    # Intel build: Apple Silicon build machines are often at capacity. Runs on
+    # Apple Silicon Macs too, through Rosetta.
+    runs-on: macos-15-intel
     steps:
       - uses: actions/checkout@v4
 
@@ -31,12 +33,14 @@ jobs:
       - name: Make icon
         run: python make_icon.py
 
-      - name: Get ffmpeg + ffprobe (static builds, Apple Silicon)
+      - name: Get ffmpeg + ffprobe (static builds)
         run: |
           set -euo pipefail
+          if [ "$(uname -m)" = arm64 ]; then ARCH=arm64; else ARCH=amd64; fi
+          echo "Machine: $(uname -m) -> ffmpeg $ARCH"
           for t in ffmpeg ffprobe; do
             curl -fsSL --retry 3 -o "$t.zip" \
-              "https://ffmpeg.martin-riedl.de/redirect/latest/macos/arm64/release/$t.zip"
+              "https://ffmpeg.martin-riedl.de/redirect/latest/macos/$ARCH/release/$t.zip"
             mkdir -p "x_$t" && unzip -o -q "$t.zip" -d "x_$t"
             find "x_$t" -type f -name "$t" -exec mv {} . \;
             chmod +x "$t"
@@ -97,4 +101,4 @@ jobs:
             System Settings → Privacy & Security, scroll down, and click **Open Anyway**.
             You only need to do this once.
 
-            For Apple Silicon Macs (M1 and newer). ffmpeg is built in, and the download engine updates itself.
+            Works on Intel and Apple Silicon Macs (on Apple Silicon, macOS may offer to install Rosetta the first time - click Install). ffmpeg is built in, and the download engine updates itself.
