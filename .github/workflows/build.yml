@@ -55,6 +55,10 @@ jobs:
             echo "ffmpeg is not self-contained"; exit 1
           fi
 
+      - name: Test-encode every format/codec combination
+        run: |
+          python convert_tab.py --matrix "$PWD/ffmpeg" codec_support.json codec-test-results.txt
+
       - name: Build Video Downloader.app
         run: |
           set -euo pipefail
@@ -68,6 +72,8 @@ jobs:
             --collect-submodules yt_dlp \
             --collect-all libtorrent \
             --hidden-import torrent_tab \
+            --hidden-import convert_tab \
+            --add-data "codec_support.json:." \
             --collect-data certifi \
             video_downloader.py
           codesign --force --deep --sign - "dist/Video Downloader.app"
@@ -102,7 +108,9 @@ jobs:
           tag_name: build-${{ github.run_number }}
           name: Video Downloader (build ${{ github.run_number }})
           make_latest: true
-          files: Video-Downloader-Mac.zip
+          files: |
+            Video-Downloader-Mac.zip
+            codec-test-results.txt
           body: |
             **Install:** download `Video-Downloader-Mac.zip`, double-click it, and drag
             **Video Downloader** into your Applications folder.

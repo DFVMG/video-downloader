@@ -352,7 +352,7 @@ class DownloaderApp:
     def __init__(self, root: tk.Tk):
         self.root = root
         self.root.title(APP_TITLE)
-        self.root.geometry("820x600")
+        self.root.geometry("860x640")
         self.root.minsize(600, 460)
 
         self.msg_queue: "queue.Queue[tuple]" = queue.Queue()
@@ -394,7 +394,18 @@ class DownloaderApp:
         except Exception as e:  # noqa: BLE001 - never let the torrent tab break the video tab
             ttk.Label(tor, text=f"The Torrents tab couldn't start:\n{e}",
                       justify="left").pack(padx=20, pady=20, anchor="w")
-        self.notebook.select(int(load_setting("last_tab", 0) or 0))
+        conv = ttk.Frame(self.notebook)
+        self.notebook.add(conv, text="  Convert  ")
+        try:
+            from convert_tab import ConvertTab
+            self.converter = ConvertTab(conv, self.ffmpeg_path, load_setting, save_setting)
+        except Exception as e:  # noqa: BLE001 - never let the converter break the other tabs
+            ttk.Label(conv, text=f"The Convert tab couldn't start:\n{e}",
+                      justify="left").pack(padx=20, pady=20, anchor="w")
+        try:
+            self.notebook.select(int(load_setting("last_tab", 0) or 0))
+        except tk.TclError:
+            pass
         self.notebook.bind("<<NotebookTabChanged>>", lambda e: save_setting(
             "last_tab", self.notebook.index(self.notebook.select())))
 
@@ -999,7 +1010,27 @@ def main():
     if "--selftest" in sys.argv:            # used by the build to check bundling
         from torrent_tab import selftest
         print(f"video engine: yt-dlp {engine_version()} ({ENGINE_SOURCE}); ffmpeg: {find_ffmpeg()}")
-        sys.exit(selftest())
+        rc = selftest()
+        import convert_tab as ct
+        import subprocess as sp
+        import tempfile
+        ff = find_ffmpeg()
+        support = ct.load_support()
+        print(f"converter: {len(ct.available_encoders(ff))} encoders; support table "
+              f"{'bundled' if support else 'MISSING'}")
+        t = tempfile.mkdtemp()
+        src = os.path.join(t, "s.mkv")
+        sp.run([ff, "-y", "-loglevel", "error", "-f", "lavfi", "-i", "testsrc2=size=320x240:rate=25",
+                "-f", "lavfi", "-i", "sine", "-t", "1", "-c:v", "ffv1", "-c:a", "pcm_s16le", src], check=True)
+        fp = os.path.join(os.path.dirname(ff), "ffprobe")
+        info = ct.probe(fp, src)
+        for cont, vc, ac in (("mp4", "h264", "aac"), ("mov", "prores", "pcm16"), ("mp3", "copy", "mp3")):
+            cmd = ct.build_command(ff, src, os.path.join(t, "o." + cont), cont, vc, ac, 2, 0, 0, True,
+                                   ct.available_encoders(ff), info)
+            ok, err = ct.run_ffmpeg(cmd, info["duration"])
+            print(f"converter {cont}/{vc}/{ac}: {'OK' if ok else 'FAILED ' + err[-200:]}")
+            rc |= 0 if ok else 1
+        sys.exit(rc if support else 1)
     root = tk.Tk()
     if sys.platform.startswith("linux"):
         try:

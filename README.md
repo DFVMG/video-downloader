@@ -9,6 +9,7 @@ A standalone Mac app: paste a link, pick video or MP3, click Download.
 - Up to 4K/8K/HDR; ffmpeg built in
 - **Video file** toggle: **MP4** (plays in QuickTime, Photos, iPhone, TVs; converts with the Mac's hardware encoder only when needed) or **MKV** (keeps the original streams untouched; play in VLC or IINA)
 - The download engine (yt-dlp) updates itself; there's also an **Update engine** button
+- **Convert tab**: batch-convert files between 28 formats (MP4, MOV, MKV, WebM, AVI, MPEG-TS, WMV, GIF, MP3, FLAC, WAV…) with 34 video and 17 audio codecs (H.264, HEVC, AV1, VP9, ProRes, DNxHR, CineForm, lossless FFV1, AAC, Opus, FLAC, ALAC, AC-3, DTS…); quality, size and frame-rate options; Mac hardware encoding. Every combination is test-encoded during the build and only working ones are offered (see `codec-test-results.txt` on each release)
 - **Torrents tab**: add a magnet link, a .torrent file or a link to one; live progress, speed, peers and time left; pause/resume/remove; picks up where it left off after reopening; optional "stop sharing when finished" (built on libtorrent)
 
 ## Get the app
