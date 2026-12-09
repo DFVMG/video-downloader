@@ -358,6 +358,9 @@ class DownloaderApp:
         self.msg_queue: "queue.Queue[tuple]" = queue.Queue()
         self.worker: threading.Thread | None = None
         self.cancel_requested = False
+        self.qitems: dict[str, dict] = {}      # queue row id -> {"url", "opts", "state"}
+        self.current_iid: str | None = None
+        self._qseq = 0
         self.ffmpeg_path = find_ffmpeg()
         self.has_ffmpeg = self.ffmpeg_path is not None
 
@@ -482,9 +485,9 @@ class DownloaderApp:
 
         btns = ttk.Frame(frm)
         btns.grid(row=7, column=0, columnspan=4, sticky="ew", **pad)
-        self.download_btn = ttk.Button(btns, text="Download", command=self._start)
+        self.download_btn = ttk.Button(btns, text="Add to queue", command=self._start)
         self.download_btn.pack(side="left")
-        self.cancel_btn = ttk.Button(btns, text="Cancel", command=self._cancel, state="disabled")
+        self.cancel_btn = ttk.Button(btns, text="Cancel current", command=self._cancel, state="disabled")
         self.cancel_btn.pack(side="left", padx=8)
         ttk.Button(btns, text="Open folder", command=self._open_folder).pack(side="right")
         self.update_btn = ttk.Button(btns, text="Update engine", command=self._manual_update)
@@ -495,21 +498,43 @@ class DownloaderApp:
                                              daemon=True).start())
         self.app_update_btn.pack(side="right")
 
+        # ---- download queue ----
+        qf = ttk.Frame(frm)
+        qf.grid(row=8, column=0, columnspan=4, sticky="nsew", **pad)
+        frm.rowconfigure(8, weight=2)
+        self.qtree = ttk.Treeview(qf, columns=("item", "status"), show="headings", height=6,
+                                  selectmode="extended")
+        self.qtree.heading("item", text="Queue - paste links one after another")
+        self.qtree.heading("status", text="Status")
+        self.qtree.column("item", width=520, stretch=True, anchor="w")
+        self.qtree.column("status", width=200, stretch=False, anchor="w")
+        qsb = ttk.Scrollbar(qf, command=self.qtree.yview)
+        self.qtree.configure(yscrollcommand=qsb.set)
+        self.qtree.pack(side="left", fill="both", expand=True)
+        qsb.pack(side="right", fill="y")
+        qb = ttk.Frame(frm)
+        qb.grid(row=9, column=0, columnspan=4, sticky="ew", padx=10)
+        ttk.Button(qb, text="Remove", command=self._q_remove).pack(side="left")
+        ttk.Button(qb, text="Clear finished", command=self._q_clear_finished).pack(side="left", padx=8)
+        ttk.Button(qb, text="Retry failed", command=self._q_retry).pack(side="left")
+        self.q_count_var = tk.StringVar(value="")
+        ttk.Label(qb, textvariable=self.q_count_var, foreground="#666").pack(side="right")
+
         self.progress = ttk.Progressbar(frm, mode="determinate", maximum=100)
-        self.progress.grid(row=8, column=0, columnspan=4, sticky="ew", **pad)
+        self.progress.grid(row=10, column=0, columnspan=4, sticky="ew", **pad)
         self.status_var = tk.StringVar(value="Ready")
-        ttk.Label(frm, textvariable=self.status_var).grid(row=9, column=0, columnspan=4, sticky="w", padx=10)
+        ttk.Label(frm, textvariable=self.status_var).grid(row=11, column=0, columnspan=4, sticky="w", padx=10)
 
         log_frame = ttk.Frame(frm)
-        log_frame.grid(row=10, column=0, columnspan=4, sticky="nsew", **pad)
-        frm.rowconfigure(10, weight=1)
-        self.log = tk.Text(log_frame, height=8, wrap="word", state="disabled")
+        log_frame.grid(row=12, column=0, columnspan=4, sticky="nsew", **pad)
+        frm.rowconfigure(12, weight=1)
+        self.log = tk.Text(log_frame, height=5, wrap="word", state="disabled")
         sb = ttk.Scrollbar(log_frame, command=self.log.yview)
         self.log.configure(yscrollcommand=sb.set)
         self.log.pack(side="left", fill="both", expand=True)
         sb.pack(side="right", fill="y")
 
-        self.root.bind("<Return>", lambda e: self._start())
+        self.url_entry.bind("<Return>", lambda e: self._start())   # only in the link box
 
     def _on_mode(self):
         audio = self.mode_var.get() == "audio"
@@ -620,8 +645,7 @@ class DownloaderApp:
 
     # ---------- Start / run ----------
     def _start(self):
-        if self.worker and self.worker.is_alive():
-            return
+        """Add the link (with the current settings) to the queue, then keep going."""
         url = self.url_var.get().strip()
         if not url:
             messagebox.showwarning(APP_TITLE, "Paste a video page link or type what to search for.")
@@ -632,17 +656,88 @@ class DownloaderApp:
         except OSError as e:
             messagebox.showerror(APP_TITLE, f"Can't use that folder:\n{e}")
             return
+        if any(it["url"] == url and it["state"] in ("waiting", "active") for it in self.qitems.values()):
+            self.status_var.set("That link is already in the queue.")
+            self.url_var.set("")
+            return
 
+        self._qseq += 1
+        iid = f"q{self._qseq}"
+        mode = "MP3" if self.mode_var.get() == "audio" else self.container_var.get().upper()
+        self.qitems[iid] = {"url": url, "opts": self._build_options(), "state": "waiting",
+                            "label": url, "mode": mode}
+        self.qtree.insert("", "end", iid=iid, values=(url, f"Waiting  ({mode})"))
+        self.qtree.see(iid)
+        self.url_var.set("")            # ready for the next link
+        self.url_entry.focus()
+        self._q_update_count()
+        self._kick()
+
+    def _kick(self):
+        """Start the next waiting item if nothing is downloading."""
+        if self.worker and self.worker.is_alive():
+            return
+        nxt = next((iid for iid in self.qtree.get_children()
+                    if self.qitems.get(iid, {}).get("state") == "waiting"), None)
+        if not nxt:
+            self.current_iid = None
+            self.cancel_btn.config(state="disabled")
+            self._q_update_count()
+            return
+        it = self.qitems[nxt]
+        it["state"] = "active"
+        self.current_iid = nxt
+        self._title_sent = False
         self.cancel_requested = False
         self.progress["value"] = 0
         self.status_var.set("Starting…")
-        self.download_btn.config(state="disabled")
         self.cancel_btn.config(state="normal")
-        self._log(f"→ {url}")
-
-        opts = self._build_options()
-        self.worker = threading.Thread(target=self._run, args=(url, opts), daemon=True)
+        self.qtree.set(nxt, "status", "Starting…")
+        self._log(f"→ {it['url']}")
+        self._q_update_count()
+        self.worker = threading.Thread(target=self._run, args=(it["url"], it["opts"]), daemon=True)
         self.worker.start()
+
+    def _q_update_count(self):
+        states = [it["state"] for it in self.qitems.values()]
+        waiting, active = states.count("waiting"), states.count("active")
+        done, failed = states.count("done"), states.count("failed")
+        parts = []
+        if active:
+            parts.append("1 downloading")
+        if waiting:
+            parts.append(f"{waiting} waiting")
+        if done:
+            parts.append(f"{done} done")
+        if failed:
+            parts.append(f"{failed} failed")
+        self.q_count_var.set("  •  ".join(parts))
+
+    def _q_remove(self):
+        for iid in self.qtree.selection():
+            if iid == self.current_iid:
+                self._cancel()          # removing the active one cancels it
+                self.qitems[iid]["state"] = "removed"
+            else:
+                self.qitems.pop(iid, None)
+            self.qtree.delete(iid)
+        self._q_update_count()
+
+    def _q_clear_finished(self):
+        for iid in list(self.qtree.get_children()):
+            if self.qitems.get(iid, {}).get("state") in ("done", "failed", "cancelled"):
+                self.qitems.pop(iid, None)
+                self.qtree.delete(iid)
+        self._q_update_count()
+
+    def _q_retry(self):
+        for iid in self.qtree.get_children():
+            it = self.qitems.get(iid)
+            if it and it["state"] in ("failed", "cancelled"):
+                it["state"] = "waiting"
+                self.qtree.set(iid, "status", f"Waiting  ({it['mode']})")
+        self._q_update_count()
+        self._kick()
 
     @staticmethod
     def _is_link(text: str) -> bool:
@@ -954,6 +1049,11 @@ class DownloaderApp:
             if d.get("eta") is not None:
                 text += f"  •  {int(d['eta'])}s left"
             self.msg_queue.put(("progress", pct, text, ""))
+            if not getattr(self, "_title_sent", True):
+                title = (d.get("info_dict") or {}).get("title")
+                if title:
+                    self._title_sent = True
+                    self.msg_queue.put(("title", title))
         elif status == "finished":
             self.msg_queue.put(("log", f"   downloaded: {os.path.basename(d.get('filename', ''))}"))
 
@@ -1033,6 +1133,14 @@ class DownloaderApp:
                     _, pct, text, _name = msg
                     self.progress["value"] = pct
                     self.status_var.set(text)
+                    if self.current_iid and self.qtree.exists(self.current_iid):
+                        short = text.split("  •")[0].replace("…", "").strip()
+                        self.qtree.set(self.current_iid, "status", short)
+                elif kind == "title":
+                    if self.current_iid and self.qtree.exists(self.current_iid):
+                        it = self.qitems.get(self.current_iid, {})
+                        it["label"] = msg[1]
+                        self.qtree.set(self.current_iid, "item", msg[1])
                 elif kind == "status":
                     self.status_var.set(msg[1])
                 elif kind == "log":
@@ -1040,6 +1148,7 @@ class DownloaderApp:
                 elif kind == "app_update_available":
                     rel = msg[1]
                     busy = (self.worker and self.worker.is_alive()) or \
+                        any(i["state"] == "waiting" for i in self.qitems.values()) or \
                         (getattr(getattr(self, "converter", None), "worker", None) is not None
                          and self.converter.worker.is_alive())
                     if busy:
@@ -1060,10 +1169,24 @@ class DownloaderApp:
                     text = msg[1]
                     self.status_var.set(text if len(text) < 90 else text[:87] + "…")
                     self._log(text)
-                    if text == "Finished!":
-                        self.progress["value"] = 100
-                    self.download_btn.config(state="normal")
+                    iid = self.current_iid
+                    it = self.qitems.get(iid) if iid else None
+                    if it and it["state"] != "removed":
+                        if text == "Finished!":
+                            it["state"], label = "done", "✓ Done"
+                            self.progress["value"] = 100
+                        elif text == "Cancelled.":
+                            it["state"], label = "cancelled", "Cancelled"
+                        else:
+                            it["state"], label = "failed", "✗ Failed - see log"
+                        if self.qtree.exists(iid):
+                            self.qtree.set(iid, "status", label)
+                    elif it:
+                        self.qitems.pop(iid, None)
+                    self.current_iid = None
                     self.cancel_btn.config(state="disabled")
+                    self._q_update_count()
+                    self.root.after(50, self._kick)      # on to the next link
         except queue.Empty:
             pass
         self.root.after(100, self._poll_queue)
