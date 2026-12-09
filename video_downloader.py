@@ -686,8 +686,15 @@ class DownloaderApp:
                     raise FriendlyError(friendly) from e
                 if not self._is_unsupported(e):
                     raise
-                # Site not recognized - dig into the page for the video stream.
-                self.msg_queue.put(("log", "   Site not recognized - looking for the video stream on the page…"))
+                # yt-dlp couldn't handle it - dig into the page for the video stream.
+                if "unsupported url" in str(e).lower():
+                    self.msg_queue.put(("log", "   Site not recognized - looking for the video stream on the page…"))
+                else:
+                    reason = re.sub(r"^ERROR:\s*", "", str(e)).split(";")[0][:160]
+                    self.msg_queue.put(("log", f"   This site's built-in support failed ({reason})."))
+                    self.msg_queue.put(("log", "   Tip: click 'Update engine', then quit and reopen the app. "
+                                               "Meanwhile, looking for the stream on the page…"))
+                self.sniff_broken_extractor = "unsupported url" not in str(e).lower()
                 self._sniff_and_download(url, opts)
 
             self.msg_queue.put(("done", "Cancelled." if self.cancel_requested else "Finished!"))
@@ -715,6 +722,29 @@ class DownloaderApp:
             title = urlparse(fallback).netloc or "video"
         return yt_dlp.utils.sanitize_filename(title, restricted=False)[:150] or "video"
 
+    PREVIEW_WORDS = ("thumb", "preview", "sprite", "poster", "trailer", "teaser", "/sfw/",
+                     "/ads/", "ad.", "promo", "hover", "storyboard")
+
+    @staticmethod
+    def _looks_like_preview(u: str) -> bool:
+        """Thumbnail hover-clips, trailers and ads that pages embed next to the real video."""
+        lu = u.lower()
+        if any(w in lu for w in DownloaderApp.PREVIEW_WORDS):
+            return True
+        m = re.search(r"/(\d{2,4})x(\d{2,4})\.(?:webm|mp4|m4v)\b", lu)   # e.g. /526x298.webm
+        return bool(m and int(m.group(2)) < 480)
+
+    def _media_seconds(self, path: str) -> float:
+        if not self.ffmpeg_path or not os.path.exists(path):
+            return -1
+        ffprobe = os.path.join(os.path.dirname(self.ffmpeg_path), "ffprobe")
+        if not os.path.exists(ffprobe):
+            ffprobe = shutil.which("ffprobe") or ffprobe
+        try:
+            return probe_media(ffprobe, path)["duration"]
+        except Exception:  # noqa: BLE001
+            return -1
+
     @staticmethod
     def _find_streams(page: str, base: str) -> tuple[list[str], list[str]]:
         text = page.replace("\\/", "/").replace("\\u0026", "&").replace("\\u002F", "/")
@@ -732,13 +762,11 @@ class DownloaderApp:
                 return 0 if ("master" in lu or "playlist" in lu or "index" in lu) else 1
             if ".mpd" in lu:
                 return 2
-            if any(k in lu for k in ("preview", "thumb", "sprite", "trailer", "teaser", "ad.", "/ads/")):
-                return 5
             return 3
 
         seen, media = set(), []
         for u in sorted(found, key=rank):
-            if u not in seen:
+            if u not in seen and not DownloaderApp._looks_like_preview(u):
                 seen.add(u)
                 media.append(u)
 
@@ -761,6 +789,7 @@ class DownloaderApp:
         folder = self.folder_var.get()
         origin = "{0.scheme}://{0.netloc}/".format(urlparse(page_url))
 
+        found_preview = False
         # 1) Direct stream/video URLs found in the page
         for stream in media[:6]:
             if self.cancel_requested:
@@ -774,13 +803,24 @@ class DownloaderApp:
             }
             try:
                 with self._ydl(s_opts) as ydl:
-                    ydl.download([stream])
-                return
+                    info = ydl.extract_info(stream, download=True)
             except yt_dlp.utils.DownloadError as e:
                 friendly = self._friendly(e)
                 if friendly and "drm" in str(e).lower():
                     raise FriendlyError(friendly) from e
                 continue
+            path = ((info or {}).get("requested_downloads") or [{}])[0].get("filepath") \
+                or (info or {}).get("filepath") or ""
+            secs = self._media_seconds(path)
+            if 0 <= secs < 30:
+                self.msg_queue.put(("log", f"   Skipped a {secs:.0f}-second preview clip - not the full video."))
+                try:
+                    os.remove(path)
+                except OSError:
+                    pass
+                found_preview = True
+                continue
+            return
 
         # 2) Embedded players (Vimeo, JW Player, Brightcove, etc.)
         for frame in iframes[:6]:
@@ -798,7 +838,14 @@ class DownloaderApp:
                     raise FriendlyError(friendly) from e
                 continue
 
+        if getattr(self, "sniff_broken_extractor", False):
+            raise FriendlyError(
+                "Couldn't get the full video. This site's built-in support looks out of date: click "
+                "'Update engine', quit and reopen the app (⌘Q), and try again. If that doesn't help, "
+                "use your browser's Developer Tools → Network tab, filter by 'm3u8', play the "
+                "video, copy that link and paste it here.")
         raise FriendlyError(
+            ("Only found short preview clips on that page, not the full video. " if found_preview else "") +
             "Couldn't find a downloadable video on that page. If the video only appears after "
             "you log in, set 'Use sign-in from' to your browser. Some players load the stream "
             "with scripts - in that case, open the browser's DevTools (F12) → Network tab, "
