@@ -8,6 +8,11 @@ on:
 permissions:
   contents: write
 
+# A newer push replaces a build that is still waiting or running
+concurrency:
+  group: mac-build
+  cancel-in-progress: true
+
 jobs:
   build:
     runs-on: macos-latest   # Apple Silicon

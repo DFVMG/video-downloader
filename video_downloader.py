@@ -385,9 +385,10 @@ class DownloaderApp:
 
         ttk.Label(frm, text="Page link or search:").grid(row=0, column=0, sticky="w", **pad)
         self.url_var = tk.StringVar()
-        url_entry = ttk.Entry(frm, textvariable=self.url_var)
-        url_entry.grid(row=0, column=1, columnspan=2, sticky="ew", **pad)
-        url_entry.focus()
+        self.url_entry = ttk.Entry(frm, textvariable=self.url_var)
+        self.url_entry.grid(row=0, column=1, sticky="ew", **pad)
+        self.url_entry.focus()
+        ttk.Button(frm, text="Clear", command=self._clear_url).grid(row=0, column=2, **pad)
         ttk.Button(frm, text="Paste", command=self._paste).grid(row=0, column=3, **pad)
 
         ttk.Label(frm, text="Download as:").grid(row=1, column=0, sticky="w", **pad)
@@ -486,6 +487,10 @@ class DownloaderApp:
         if opts.get("_want_mp4"):
             ydl.add_post_processor(make_mp4_postprocessor(self), when="post_process")
         return ydl
+
+    def _clear_url(self):
+        self.url_var.set("")
+        self.url_entry.focus()
 
     def _paste(self):
         try:
