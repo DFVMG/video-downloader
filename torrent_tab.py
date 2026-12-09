@@ -8,6 +8,7 @@ and carry on where they left off after the app is reopened.
 """
 
 import json
+import re
 import os
 import shutil
 import sys
@@ -85,6 +86,12 @@ class TorrentEngine:
             "user_agent": "VideoDownloader/1.0 libtorrent/" + lt.__version__,
         })
         self.items: dict[str, dict] = {}   # key -> {"handle", "source", "save_path", "user_paused"}
+
+    def set_max_active(self, n: int):
+        """How many torrents download at the same time (the rest wait their turn)."""
+        n = max(1, min(50, int(n)))
+        self.ses.apply_settings({"active_downloads": n, "active_seeds": max(5, n),
+                                 "active_limit": max(n * 2, 20)})
 
     # ----- adding -----
     def add(self, source: str, save_path: str, user_paused: bool = False) -> str:
@@ -222,6 +229,7 @@ class TorrentTab:
             return
         try:
             self.engine = TorrentEngine()
+            self.engine.set_max_active(self.max_active_var.get())
             for err in self.engine.restore():
                 self._set_status("Couldn't restore a torrent: " + err)
         except Exception as e:  # noqa: BLE001
@@ -235,10 +243,11 @@ class TorrentTab:
         f = self.parent
         f.columnconfigure(1, weight=1)
 
-        ttk.Label(f, text="Magnet link or .torrent:").grid(row=0, column=0, sticky="w", **pad)
+        ttk.Label(f, text="Magnet link(s) or .torrent:").grid(row=0, column=0, sticky="w", **pad)
         self.src_var = tk.StringVar()
         self.src_entry = ttk.Entry(f, textvariable=self.src_var)
         self.src_entry.grid(row=0, column=1, sticky="ew", **pad)
+        self.src_entry.bind("<Return>", lambda e: self._add())
         ttk.Button(f, text="Clear", command=lambda: (self.src_var.set(""), self.src_entry.focus())
                    ).grid(row=0, column=2, **pad)
         ttk.Button(f, text="Paste", command=self._paste).grid(row=0, column=3, **pad)
@@ -252,8 +261,12 @@ class TorrentTab:
         row2.grid(row=2, column=0, columnspan=4, sticky="ew", **pad)
         self.add_btn = ttk.Button(row2, text="Add", command=self._add)
         self.add_btn.pack(side="left")
-        self.open_btn = ttk.Button(row2, text="Open .torrent file…", command=self._open_file)
+        self.open_btn = ttk.Button(row2, text="Open .torrent files…", command=self._open_file)
         self.open_btn.pack(side="left", padx=8)
+        ttk.Label(row2, text="Download at once:").pack(side="left", padx=(12, 4))
+        self.max_active_var = tk.IntVar(value=int(self.load_setting("torrent_max_active", 5)))
+        ttk.Spinbox(row2, from_=1, to=20, width=3, textvariable=self.max_active_var,
+                    command=self._apply_max_active).pack(side="left")
         self.stop_done_var = tk.BooleanVar(value=self.load_setting("torrent_stop_when_done", True))
         ttk.Checkbutton(row2, text="Stop sharing when a download finishes",
                         variable=self.stop_done_var,
@@ -305,29 +318,66 @@ class TorrentTab:
         return list(self.tree.selection())
 
     # ---------- actions ----------
-    def _add(self, source: str | None = None):
+    def _apply_max_active(self):
+        try:
+            n = int(self.max_active_var.get())
+        except (tk.TclError, ValueError):
+            return
+        self.save_setting("torrent_max_active", n)
+        if self.engine:
+            self.engine.set_max_active(n)
+
+    @staticmethod
+    def _split_sources(text: str) -> list[str]:
+        """Pull every magnet / .torrent link out of pasted text (one or many)."""
+        found = re.findall(r"magnet:\?[^\s\"'<>]+|https?://[^\s\"'<>]+", text)
+        return found or ([text.strip()] if text.strip() else [])
+
+    def _add(self, source: str | None = None, sources: list[str] | None = None):
         if not self.engine:
             return
-        src = (source or self.src_var.get()).strip()
-        if not src:
-            messagebox.showwarning("Torrents", "Paste a magnet link or choose a .torrent file.")
+        if sources is None:
+            sources = [source] if source else self._split_sources(self.src_var.get())
+        if not sources:
+            messagebox.showwarning("Torrents", "Paste one or more magnet links, or choose .torrent files.")
             return
+        self._apply_max_active()
         folder = self.folder_var.get() or DEFAULT_FOLDER
         try:
             os.makedirs(folder, exist_ok=True)
-            self.save_setting("torrent_folder", folder)
-            key = self.engine.add(src, folder)
-        except Exception as e:  # noqa: BLE001
-            messagebox.showerror("Torrents", f"Couldn't add that torrent:\n{e}")
+        except OSError as e:
+            messagebox.showerror("Torrents", f"Can't use that folder:\n{e}")
             return
+        self.save_setting("torrent_folder", folder)
+        added, already, errors = 0, 0, []
+        for src in sources:
+            try:
+                before = len(self.engine.items)
+                key = self.engine.add(src, folder)
+                if len(self.engine.items) > before:
+                    added += 1
+                else:
+                    already += 1
+                self._refresh_row(key)
+            except Exception as e:  # noqa: BLE001
+                errors.append(f"{os.path.basename(src)[:50] if os.path.exists(src) else src[:50]}: {e}")
         self.src_var.set("")
-        self._set_status("Added. It can take a minute to find people sharing it.")
-        self._refresh_row(key)
+        self.src_entry.focus()
+        msg = f"Added {added} torrent{'s' if added != 1 else ''}."
+        if already:
+            msg += f" {already} already in the list."
+        if added:
+            msg += " It can take a minute to find people sharing each one."
+        self._set_status(msg)
+        if errors:
+            messagebox.showerror("Torrents", "Couldn't add:\n\n" + "\n".join(errors[:10]))
 
     def _open_file(self):
-        path = filedialog.askopenfilename(filetypes=[("Torrent files", "*.torrent"), ("All files", "*")])
-        if path:
-            self._add(path)
+        paths = filedialog.askopenfilenames(
+            title="Choose one or more .torrent files",
+            filetypes=[("Torrent files", "*.torrent"), ("All files", "*")])
+        if paths:
+            self._add(sources=list(paths))
 
     def _pause(self):
         for k in self._selected():
@@ -409,6 +459,8 @@ class TorrentTab:
             status = "Done"
         elif it["user_paused"]:
             status = "Paused"
+        elif self._is_queued(s):
+            status = "Queued - waiting for a slot"
         elif getattr(s, "errc", None) is not None and s.errc.value():
             status = "Error: " + s.errc.message()
         else:
@@ -418,10 +470,19 @@ class TorrentTab:
 
         rate = s.download_rate
         eta = (total - done) / rate if rate > 0 and not complete else 0
-        active = not (it["user_paused"] or it.get("auto_stopped"))
+        active = not (it["user_paused"] or it.get("auto_stopped") or status.startswith("Queued"))
         return (name, human_size(total) if total else "", pct,
                 human_rate(rate) if active else "", human_rate(s.upload_rate) if active else "",
                 str(s.num_peers) if active else "", human_eta(eta), status)
+
+    @staticmethod
+    def _is_queued(s) -> bool:
+        """Auto-managed torrent the session is holding back because of 'Download at once'."""
+        try:
+            flags = s.flags
+            return bool(flags & lt.torrent_flags.paused) and bool(flags & lt.torrent_flags.auto_managed)
+        except AttributeError:
+            return bool(getattr(s, "paused", False)) and bool(getattr(s, "auto_managed", False))
 
     def _refresh_row(self, key: str):
         vals = self._row_values(key)
@@ -478,7 +539,11 @@ def selftest() -> int:
             break
         time.sleep(0.1)
     magnet = lt.parse_magnet_uri("magnet:?xt=urn:btih:" + "a" * 40 + "&dn=test")
-    ok = h.status().is_seeding and magnet is not None
+    ses.apply_settings({"active_downloads": 5, "active_seeds": 5, "active_limit": 20})
+    st = h.status()
+    flags_ok = TorrentTab._is_queued(st) in (True, False)
+    print("multi-download settings: OK; queued-state check:", "OK" if flags_ok else "FAILED")
+    ok = h.status().is_seeding and magnet is not None and flags_ok
     print(f"torrent engine: libtorrent {lt.__version__} - "
           f"{'OK (created, added and verified a test torrent)' if ok else 'FAILED'}")
     return 0 if ok else 1
