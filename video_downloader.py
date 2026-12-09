@@ -352,7 +352,7 @@ class DownloaderApp:
     def __init__(self, root: tk.Tk):
         self.root = root
         self.root.title(APP_TITLE)
-        self.root.geometry("720x540")
+        self.root.geometry("820x600")
         self.root.minsize(600, 460)
 
         self.msg_queue: "queue.Queue[tuple]" = queue.Queue()
@@ -379,9 +379,24 @@ class DownloaderApp:
     # ---------- UI ----------
     def _build_ui(self):
         pad = {"padx": 10, "pady": 6}
-        frm = ttk.Frame(self.root)
-        frm.pack(fill="both", expand=True, padx=8, pady=8)
+        self.notebook = ttk.Notebook(self.root)
+        self.notebook.pack(fill="both", expand=True, padx=8, pady=8)
+
+        frm = ttk.Frame(self.notebook)
+        self.notebook.add(frm, text="  Videos  ")
         frm.columnconfigure(1, weight=1)
+
+        tor = ttk.Frame(self.notebook)
+        self.notebook.add(tor, text="  Torrents  ")
+        try:
+            from torrent_tab import TorrentTab
+            self.torrents = TorrentTab(tor, load_setting, save_setting)
+        except Exception as e:  # noqa: BLE001 - never let the torrent tab break the video tab
+            ttk.Label(tor, text=f"The Torrents tab couldn't start:\n{e}",
+                      justify="left").pack(padx=20, pady=20, anchor="w")
+        self.notebook.select(int(load_setting("last_tab", 0) or 0))
+        self.notebook.bind("<<NotebookTabChanged>>", lambda e: save_setting(
+            "last_tab", self.notebook.index(self.notebook.select())))
 
         ttk.Label(frm, text="Page link or search:").grid(row=0, column=0, sticky="w", **pad)
         self.url_var = tk.StringVar()
@@ -934,6 +949,10 @@ class DownloaderApp:
 
 
 def main():
+    if "--selftest" in sys.argv:            # used by the build to check bundling
+        from torrent_tab import selftest
+        print(f"video engine: yt-dlp {engine_version()} ({ENGINE_SOURCE}); ffmpeg: {find_ffmpeg()}")
+        sys.exit(selftest())
     root = tk.Tk()
     if sys.platform.startswith("linux"):
         try:
