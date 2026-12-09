@@ -59,6 +59,11 @@ jobs:
         run: |
           python convert_tab.py --matrix "$PWD/ffmpeg" codec_support.json codec-test-results.txt
 
+      - name: Stamp build number
+        run: |
+          echo '{"build": ${{ github.run_number }}, "repo": "${{ github.repository }}"}' > build_info.json
+          cat build_info.json
+
       - name: Build Video Downloader.app
         run: |
           set -euo pipefail
@@ -74,6 +79,8 @@ jobs:
             --hidden-import torrent_tab \
             --hidden-import convert_tab \
             --add-data "codec_support.json:." \
+            --add-data "build_info.json:." \
+            --hidden-import app_update \
             --collect-data certifi \
             video_downloader.py
           codesign --force --deep --sign - "dist/Video Downloader.app"
@@ -93,6 +100,14 @@ jobs:
           fi
           kill "$PID" || true
           echo "App launched OK"
+
+      - name: Updater self-test (download, unpack and verify the current release)
+        run: |
+          python -c "
+          import app_update as u
+          rel = u.latest_release(); print('latest release:', rel['name'])
+          app = u.download_and_verify(rel); print('verified OK:', app)
+          "
 
       - name: Package
         run: ditto -c -k --keepParent "dist/Video Downloader.app" "Video-Downloader-Mac.zip"

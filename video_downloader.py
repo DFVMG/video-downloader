@@ -372,6 +372,14 @@ class DownloaderApp:
             if FROZEN and should_auto_check():
                 # Quietly keep the engine current - sites change often.
                 threading.Thread(target=self._auto_update, daemon=True).start()
+        if FROZEN:
+            try:
+                import app_update
+                self._log(f"App version: build {app_update.build_info().get('build', '?')}")
+                if app_update.should_check():
+                    threading.Thread(target=self._check_app_update, args=(False,), daemon=True).start()
+            except Exception:  # noqa: BLE001
+                pass
         if not self.has_ffmpeg:
             self._log("Note: ffmpeg not found. Streamed videos, MP3 conversion and quality "
                       "above ~720p need it. Install it in Terminal:  brew install ffmpeg")
@@ -481,6 +489,11 @@ class DownloaderApp:
         ttk.Button(btns, text="Open folder", command=self._open_folder).pack(side="right")
         self.update_btn = ttk.Button(btns, text="Update engine", command=self._manual_update)
         self.update_btn.pack(side="right", padx=8)
+        self.app_update_btn = ttk.Button(btns, text="Check for app update",
+                                         command=lambda: threading.Thread(
+                                             target=self._check_app_update, args=(True,),
+                                             daemon=True).start())
+        self.app_update_btn.pack(side="right")
 
         self.progress = ttk.Progressbar(frm, mode="determinate", maximum=100)
         self.progress.grid(row=8, column=0, columnspan=4, sticky="ew", **pad)
@@ -972,6 +985,41 @@ class DownloaderApp:
 
         threading.Thread(target=work, daemon=True).start()
 
+    # ---------- App updates (no browser download = no security prompt) ----------
+    def _check_app_update(self, manual: bool):
+        try:
+            import app_update
+            if not FROZEN:
+                if manual:
+                    self.msg_queue.put(("status", "App updates only work in the packaged app."))
+                return
+            rel = app_update.check()
+        except Exception as e:  # noqa: BLE001
+            if manual:
+                self.msg_queue.put(("status", f"Couldn't check for app updates: {e}"))
+            return
+        if rel:
+            self.msg_queue.put(("app_update_available", rel))
+        elif manual:
+            self.msg_queue.put(("status", "You have the newest version of the app."))
+
+    def _install_app_update(self, rel: dict):
+        import app_update
+
+        def work():
+            try:
+                new_app = app_update.download_and_verify(
+                    rel, lambda p: self.msg_queue.put(
+                        ("progress", p, f"Downloading app update… {p:5.1f}%", "")))
+                app_update.install_and_relaunch(new_app)
+                self.msg_queue.put(("app_update_ready", None))
+            except Exception as e:  # noqa: BLE001
+                self.msg_queue.put(("status", f"App update failed: {e}"))
+                self.msg_queue.put(("log", f"App update failed: {e}"))
+
+        self.status_var.set("Downloading app update…")
+        threading.Thread(target=work, daemon=True).start()
+
     def _cancel(self):
         self.cancel_requested = True
         self.status_var.set("Cancelling…")
@@ -989,6 +1037,21 @@ class DownloaderApp:
                     self.status_var.set(msg[1])
                 elif kind == "log":
                     self._log(msg[1])
+                elif kind == "app_update_available":
+                    rel = msg[1]
+                    busy = (self.worker and self.worker.is_alive()) or \
+                        (getattr(getattr(self, "converter", None), "worker", None) is not None
+                         and self.converter.worker.is_alive())
+                    if busy:
+                        self._log(f"A new version (build {rel['build']}) is ready - click "
+                                  "'Check for app update' when your download finishes.")
+                    elif messagebox.askyesno(
+                            APP_TITLE,
+                            f"A new version of Video Downloader is available (build {rel['build']}).\n\n"
+                            "Update now? The app will close, update itself and reopen in a few seconds."):
+                        self._install_app_update(rel)
+                elif kind == "app_update_ready":
+                    self.root.after(300, self.root.destroy)
                 elif kind == "update_done":
                     self.status_var.set(msg[1])
                     self._log(msg[1])
