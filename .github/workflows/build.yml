@@ -81,6 +81,7 @@ jobs:
             --add-data "codec_support.json:." \
             --add-data "build_info.json:." \
             --hidden-import app_update \
+            --hidden-import pdf_export \
             --collect-data certifi \
             video_downloader.py
           codesign --force --deep --sign - "dist/Video Downloader.app"

@@ -534,6 +534,11 @@ class DownloaderApp:
         self.log.pack(side="left", fill="both", expand=True)
         sb.pack(side="right", fill="y")
 
+        lb = ttk.Frame(frm)
+        lb.grid(row=13, column=0, columnspan=4, sticky="ew", padx=10, pady=(0, 8))
+        ttk.Button(lb, text="Export log as PDF…", command=self._export_log_pdf).pack(side="left")
+        ttk.Button(lb, text="Clear log", command=self._clear_log).pack(side="left", padx=8)
+
         self.url_entry.bind("<Return>", lambda e: self._start())   # only in the link box
 
     def _on_mode(self):
@@ -573,6 +578,35 @@ class DownloaderApp:
             return
         import subprocess
         subprocess.Popen(["open" if sys.platform == "darwin" else "xdg-open", folder])
+
+    def _clear_log(self):
+        self.log.config(state="normal")
+        self.log.delete("1.0", "end")
+        self.log.config(state="disabled")
+        self.status_var.set("Log cleared.")
+
+    def _export_log_pdf(self):
+        text = self.log.get("1.0", "end").strip()
+        if not text:
+            messagebox.showinfo(APP_TITLE, "The log is empty - nothing to export.")
+            return
+        stamp = time.strftime("%Y-%m-%d %H-%M")
+        path = filedialog.asksaveasfilename(
+            title="Export log as PDF", defaultextension=".pdf",
+            initialdir=os.path.join(os.path.expanduser("~"), "Downloads"),
+            initialfile=f"Video Downloader log {stamp}.pdf",
+            filetypes=[("PDF document", "*.pdf")])
+        if not path:
+            return
+        try:
+            from pdf_export import text_to_pdf
+            pages = text_to_pdf(text, path, "Video Downloader log")
+        except Exception as e:  # noqa: BLE001
+            messagebox.showerror(APP_TITLE, f"Couldn't save the PDF:\n{e}")
+            return
+        self.status_var.set(f"Saved {os.path.basename(path)} ({pages} page{'s' if pages != 1 else ''}).")
+        import subprocess
+        subprocess.Popen(["open", "-R", path])      # show it in Finder
 
     def _log(self, text: str):
         self.log.config(state="normal")
@@ -1216,6 +1250,13 @@ def main():
             ok, err = ct.run_ffmpeg(cmd, info["duration"])
             print(f"converter {cont}/{vc}/{ac}: {'OK' if ok else 'FAILED ' + err[-200:]}")
             rc |= 0 if ok else 1
+        from pdf_export import text_to_pdf
+        pdf = os.path.join(t, "log.pdf")
+        pages = text_to_pdf("→ test line ✓\n" * 200, pdf, "Self-test log")
+        with open(pdf, "rb") as fh:
+            okpdf = fh.read(5) == b"%PDF-" and pages >= 2
+        print(f"log PDF export: {'OK' if okpdf else 'FAILED'} ({pages} pages)")
+        rc |= 0 if okpdf else 1
         sys.exit(rc if support else 1)
     root = tk.Tk()
     if sys.platform.startswith("linux"):
