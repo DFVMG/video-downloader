@@ -15,9 +15,9 @@ concurrency:
 
 jobs:
   build:
-    # Intel build: Apple Silicon build machines are often at capacity. Runs on
-    # Apple Silicon Macs too, through Rosetta.
-    runs-on: macos-15-intel
+    # Apple Silicon (native). If GitHub's Apple Silicon machines are at capacity,
+    # change this to macos-15-intel - the build works on either.
+    runs-on: macos-latest
     steps:
       - uses: actions/checkout@v4
 
@@ -135,7 +135,7 @@ jobs:
             System Settings → Privacy & Security, scroll down, and click **Open Anyway**.
             You only need to do this once.
 
-            Works on Intel and Apple Silicon Macs (on Apple Silicon, macOS may offer to install Rosetta the first time - click Install). ffmpeg is built in, and the download engine updates itself.
+            For Apple Silicon Macs (M1 and newer). ffmpeg is built in, and the download engine updates itself.
 
       - name: End-to-end test of the app's update button
         run: |
