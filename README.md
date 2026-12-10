@@ -1,4 +1,6 @@
-# Video Downloader (Mac)
+# #1 Video App (Mac)
+
+*(formerly Video Downloader)*
 
 A standalone Mac app: paste links, pick video or MP3, and they download one after another from a queue.
 
@@ -15,7 +17,7 @@ A standalone Mac app: paste links, pick video or MP3, and they download one afte
 
 ## Get the app
 Open the **Releases** page of this repo and download `Video-Downloader-Mac.zip`.
-Unzip it and drag **Video Downloader** to Applications.
+Unzip it and drag **#1 Video App** to Applications.
 
 First launch: macOS will block it because it isn't signed with a paid Apple certificate.
 Go to System Settings → Privacy & Security → **Open Anyway**. You only need to do this once.

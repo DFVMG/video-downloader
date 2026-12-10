@@ -89,7 +89,7 @@ def text_to_pdf(text: str, path: str, title: str = "Log"):
             f"/Contents {content_id} 0 R >>".encode()))
     kids = " ".join(f"{i} 0 R" for i in page_ids)
     objects[pages_id - 1] = f"<< /Type /Pages /Kids [{kids}] /Count {len(page_ids)} >>".encode()
-    info_id = add(b"<< /Title (" + _esc(_clean(title)) + b") /Producer (Video Downloader) >>")
+    info_id = add(b"<< /Title (" + _esc(_clean(title)) + b") /Producer (#1 Video App) >>")
     catalog_id = add(f"<< /Type /Catalog /Pages {pages_id} 0 R >>".encode())
 
     out = bytearray(b"%PDF-1.4\n%\xe2\xe3\xcf\xd3\n")

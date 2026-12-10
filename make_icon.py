@@ -7,7 +7,7 @@ S, M = 1024, 100
 def main():
     grad = Image.new("RGBA", (S, S))
     gd = ImageDraw.Draw(grad)
-    top, bot = (255, 94, 77), (196, 30, 90)
+    top, bot = (255, 176, 59), (240, 98, 22)   # orange gradient
     for y in range(S):
         t = y / S
         gd.line([(0, y), (S, y)], fill=tuple(int(top[i] + (bot[i] - top[i]) * t) for i in range(3)) + (255,))
@@ -30,9 +30,9 @@ def main():
     img = Image.alpha_composite(img, badge.filter(ImageFilter.GaussianBlur(10)))
     d = ImageDraw.Draw(img)
     d.ellipse([bx - r, by - r, bx + r, by + r], fill="white")
-    red = (210, 40, 85)
-    d.rounded_rectangle([bx - 22, by - 90, bx + 22, by + 20], radius=10, fill=red)
-    d.polygon([(bx - 70, by + 5), (bx + 70, by + 5), (bx, by + 80)], fill=red)
+    orange = (234, 106, 20)
+    d.rounded_rectangle([bx - 22, by - 90, bx + 22, by + 20], radius=10, fill=orange)
+    d.polygon([(bx - 70, by + 5), (bx + 70, by + 5), (bx, by + 80)], fill=orange)
 
     img.save("app_icon.icns", sizes=[(16, 16), (32, 32), (64, 64), (128, 128),
                                      (256, 256), (512, 512), (1024, 1024)])

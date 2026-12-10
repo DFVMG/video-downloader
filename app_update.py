@@ -1,5 +1,5 @@
 """
-In-app updates for Video Downloader.
+In-app updates for #1 Video App (formerly Video Downloader).
 
 The build writes build_info.json (build number + repo) into the app. The app
 checks the repo's latest GitHub release, and if it's newer, downloads the zip
@@ -127,7 +127,7 @@ def download_and_verify(rel: dict, on_progress=None) -> str:
     with open(os.path.join(new_app, "Contents", "Info.plist"), "rb") as f:
         bid = plistlib.load(f).get("CFBundleIdentifier")
     if bid != BUNDLE_ID:
-        raise RuntimeError(f"The update isn't Video Downloader (found {bid}).")
+        raise RuntimeError(f"The update isn't this app (found {bid}).")
     v = subprocess.run(["codesign", "--verify", "--deep", "--strict", new_app],
                        capture_output=True, text=True)
     if v.returncode != 0:
@@ -136,17 +136,21 @@ def download_and_verify(rel: dict, on_progress=None) -> str:
 
 
 HELPER = r"""#!/bin/bash
-# Waits for Video Downloader to quit, swaps in the new version, reopens it.
+# Waits for the app to quit, swaps in the new version (under the new version's
+# name, so a renamed app gets its new name), and reopens it.
 APP="$1"; NEW="$2"; PID="$3"
+DEST="$(dirname "$APP")/$(basename "$NEW")"
 for i in $(seq 1 120); do kill -0 "$PID" 2>/dev/null || break; sleep 0.5; done
 BACKUP="$(mktemp -d)/previous.app"
 if ! mv "$APP" "$BACKUP"; then open "$APP"; exit 1; fi
-if ditto "$NEW" "$APP"; then
+if [ "$DEST" != "$APP" ] && [ -e "$DEST" ]; then rm -rf "$DEST"; fi
+if ditto "$NEW" "$DEST"; then
   rm -rf "$BACKUP"
+  open "$DEST"
 else
-  rm -rf "$APP"; mv "$BACKUP" "$APP"
+  rm -rf "$DEST"; mv "$BACKUP" "$APP"
+  open "$APP"
 fi
-open "$APP"
 """
 
 

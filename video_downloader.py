@@ -1,5 +1,5 @@
 """
-Video Downloader - a simple desktop app built on yt-dlp.
+#1 Video App (formerly Video Downloader) - a simple desktop app built on yt-dlp.
 
 Works with YouTube, Vimeo, Twitch VODs, Dailymotion, news and sports sites,
 course platforms you're signed in to, direct .m3u8 / .mpd stream links, and
@@ -160,7 +160,7 @@ def mark_checked():
     except OSError:
         pass
 
-APP_TITLE = "Video Downloader"
+APP_TITLE = "#1 Video App"
 DEFAULT_FOLDER = os.path.join(os.path.expanduser("~"), "Downloads")
 
 MAX = "max"
@@ -594,13 +594,13 @@ class DownloaderApp:
         path = filedialog.asksaveasfilename(
             title="Export log as PDF", defaultextension=".pdf",
             initialdir=os.path.join(os.path.expanduser("~"), "Downloads"),
-            initialfile=f"Video Downloader log {stamp}.pdf",
+            initialfile=f"1 Video App log {stamp}.pdf",
             filetypes=[("PDF document", "*.pdf")])
         if not path:
             return
         try:
             from pdf_export import text_to_pdf
-            pages = text_to_pdf(text, path, "Video Downloader log")
+            pages = text_to_pdf(text, path, "#1 Video App log")
         except Exception as e:  # noqa: BLE001
             messagebox.showerror(APP_TITLE, f"Couldn't save the PDF:\n{e}")
             return
@@ -832,7 +832,7 @@ class DownloaderApp:
                     "Use the service's own app if it offers offline viewing.")
         if "safari" in m and ("operation not permitted" in m or "permission" in m):
             return ("macOS blocked access to Safari's sign-in. Open System Settings → Privacy & "
-                    "Security → Full Disk Access and turn on Video Downloader - or pick Firefox/Chrome.")
+                    "Security → Full Disk Access and turn on #1 Video App - or pick Firefox/Chrome.")
         if "cookie" in m and ("chrome" in m or "edge" in m or "brave" in m
                               or "decrypt" in m or "copy" in m or "keychain" in m):
             return ("Couldn't read your browser sign-in. Quit that browser (⌘Q) and try again. "
@@ -1241,7 +1241,7 @@ class DownloaderApp:
                                   "'Check for app update' when your download finishes.")
                     elif messagebox.askyesno(
                             APP_TITLE,
-                            f"A new version of Video Downloader is available (build {rel['build']}).\n\n"
+                            f"A new version of #1 Video App is available (build {rel['build']}).\n\n"
                             "Update now? The app will close, update itself and reopen in a few seconds."):
                         self._install_app_update(rel)
                 elif kind == "app_update_ready":

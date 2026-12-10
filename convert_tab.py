@@ -1,5 +1,5 @@
 """
-Convert tab for Video Downloader - convert video/audio files between formats
+Convert tab for #1 Video App - convert video/audio files between formats
 with the ffmpeg that is built into the app.
 
 The catalog below lists every container and codec the app knows how to drive.

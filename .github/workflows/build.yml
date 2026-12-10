@@ -64,12 +64,12 @@ jobs:
           echo '{"build": ${{ github.run_number }}, "repo": "${{ github.repository }}"}' > build_info.json
           cat build_info.json
 
-      - name: Build Video Downloader.app
+      - name: Build the app
         run: |
           set -euo pipefail
           pyinstaller --noconfirm --clean --log-level WARN \
             --windowed \
-            --name "Video Downloader" \
+            --name "#1 Video App" \
             --icon app_icon.icns \
             --osx-bundle-identifier com.dfvmg.videodownloader \
             --add-binary "ffmpeg:." \
@@ -84,15 +84,15 @@ jobs:
             --hidden-import pdf_export \
             --collect-data certifi \
             video_downloader.py
-          codesign --force --deep --sign - "dist/Video Downloader.app"
+          codesign --force --deep --sign - "dist/#1 Video App.app"
 
       - name: Self-test inside the packaged app
         run: |
-          "dist/Video Downloader.app/Contents/MacOS/Video Downloader" --selftest
+          "dist/#1 Video App.app/Contents/MacOS/#1 Video App" --selftest
 
       - name: Smoke test (app opens and stays open)
         run: |
-          "dist/Video Downloader.app/Contents/MacOS/Video Downloader" &
+          "dist/#1 Video App.app/Contents/MacOS/#1 Video App" &
           PID=$!
           sleep 15
           if ! kill -0 "$PID" 2>/dev/null; then
@@ -111,7 +111,7 @@ jobs:
           "
 
       - name: Package
-        run: ditto -c -k --keepParent "dist/Video Downloader.app" "Video-Downloader-Mac.zip"
+        run: ditto -c -k --keepParent "dist/#1 Video App.app" "Video-Downloader-Mac.zip"
 
       - uses: actions/upload-artifact@v4
         with:
@@ -122,14 +122,14 @@ jobs:
         uses: softprops/action-gh-release@v2
         with:
           tag_name: build-${{ github.run_number }}
-          name: Video Downloader (build ${{ github.run_number }})
+          name: "#1 Video App (build ${{ github.run_number }})"
           make_latest: true
           files: |
             Video-Downloader-Mac.zip
             codec-test-results.txt
           body: |
             **Install:** download `Video-Downloader-Mac.zip`, double-click it, and drag
-            **Video Downloader** into your Applications folder.
+            **#1 Video App** into your Applications folder.
 
             **First launch:** macOS will say it can't verify the app. Click **Done**, then go to
             System Settings → Privacy & Security, scroll down, and click **Open Anyway**.
@@ -143,8 +143,10 @@ jobs:
           sleep 20   # let GitHub's release listing catch up
           TEST="$RUNNER_TEMP/Applications"
           mkdir -p "$TEST"
+          # Start from the OLD name, to prove existing installs get renamed on update
           APP="$TEST/Video Downloader.app"
-          ditto "dist/Video Downloader.app" "$APP"
+          NEWAPP="$TEST/#1 Video App.app"
+          ditto "dist/#1 Video App.app" "$APP"
           # Pretend this copy is an old version (build 0), then re-sign it
           BI="$(find "$APP" -name build_info.json -type f | head -1)"
           echo '{"build": 0, "repo": "${{ github.repository }}"}' > "$BI"
@@ -152,15 +154,18 @@ jobs:
           echo "Before: $(cat "$BI")"
 
           # Same code path as the button: check -> download -> verify -> swap -> reopen
-          "$APP/Contents/MacOS/Video Downloader" --update-now
+          "$APP/Contents/MacOS/#1 Video App" --update-now
 
           for i in $(seq 1 60); do
-            BI="$(find "$APP" -name build_info.json -type f 2>/dev/null | head -1)"
+            BI="$(find "$NEWAPP" -name build_info.json -type f 2>/dev/null | head -1)"
             if [ -n "$BI" ] && ! grep -q '"build": 0' "$BI"; then break; fi
             sleep 2
           done
           echo "After:  $(cat "$BI")"
           grep -q '"build": 0' "$BI" && { echo "FAILED: the app was not replaced"; exit 1; }
+          [ -e "$APP" ] && { echo "FAILED: old 'Video Downloader.app' still there"; exit 1; }
+          echo "Renamed: Video Downloader.app -> #1 Video App.app"
+          APP="$NEWAPP"
 
           codesign --verify --deep --strict "$APP" && echo "Signature intact"
           if xattr -p com.apple.quarantine "$APP" >/dev/null 2>&1; then
@@ -169,9 +174,9 @@ jobs:
           echo "Not quarantined - opens without the Privacy & Security step"
 
           sleep 8
-          if pgrep -f "$APP/Contents/MacOS/Video Downloader" >/dev/null; then
+          if pgrep -f "$APP/Contents/MacOS/#1 Video App" >/dev/null; then
             echo "Updated app reopened and is running"
           else
             echo "FAILED: the updated app did not reopen"; exit 1
           fi
-          pkill -f "$APP/Contents/MacOS/Video Downloader" || true
+          pkill -f "$APP/Contents/MacOS/#1 Video App" || true

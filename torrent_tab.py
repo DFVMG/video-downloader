@@ -1,5 +1,5 @@
 """
-Torrents tab for Video Downloader - a small BitTorrent client built on libtorrent
+Torrents tab for #1 Video App - a small BitTorrent client built on libtorrent
 (the same engine used by qBittorrent and Deluge).
 
 Add a magnet link, a .torrent file, or a link to a .torrent file. Downloads
