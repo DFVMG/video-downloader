@@ -4,7 +4,7 @@
 
 A standalone Mac app: paste links, pick video or MP3, and they download one after another from a queue.
 
-- **Download queue**: keep pasting links (Return adds each one) while earlier ones download; each keeps the settings it was added with; Remove, Clear finished, Retry failed
+- **Download queue**: several downloads at once ("Download at once", default 3, up to 8); keep pasting links (Return adds each one) while others download; each keeps the settings it was added with; Remove, Clear finished, Retry failed
 - YouTube, Vimeo, Twitch VODs, Dailymotion, news/sports sites, and 1,000+ more
 - Finds the video stream on pages it doesn't recognise (.m3u8 / .mpd / embedded players)
 - "Use sign-in from" your browser for sites you're logged in to
