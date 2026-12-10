@@ -784,6 +784,45 @@ class DownloaderApp:
         t = text.strip()
         return t if t.lower().startswith(("http://", "https://")) else "https://" + t
 
+    # Video servers whose links only work when the request says which site it came from
+    CDN_SITES = {
+        "xhcdn.com": "https://xhamster.com/",
+        "xhpingcdn.com": "https://xhamster.com/",
+        "xvideos-cdn.com": "https://www.xvideos.com/",
+        "vimeocdn.com": "https://vimeo.com/",
+        "dmcdn.net": "https://www.dailymotion.com/",
+        "ttvnw.net": "https://www.twitch.tv/",
+    }
+    DIRECT_MEDIA_RE = re.compile(r"\.(m3u8|mpd|mp4|m4v|webm|mov|ts|m4s)(\?|$|/)", re.I)
+
+    @classmethod
+    def _direct_stream_headers(cls, url: str) -> dict | None:
+        """Referer/Origin for a pasted stream or file link (None for normal page links)."""
+        u = urlparse(url)
+        if not cls.DIRECT_MEDIA_RE.search(u.path):
+            return None
+        host = (u.hostname or "").lower()
+        site = next((v for k, v in cls.CDN_SITES.items() if host == k or host.endswith("." + k)), None)
+        if not site:
+            parts = host.split(".")
+            base = ".".join(parts[-3:]) if len(parts) > 2 and len(parts[-2]) <= 3 else ".".join(parts[-2:])
+            site = f"https://{base}/"
+        return {"Referer": site, "Origin": site.rstrip("/")}
+
+    def _direct_expiry_note(self, url: str):
+        """Many stream links carry an expiry time; warn if this one is expired or close."""
+        now = time.time()
+        for m in re.finditer(r"(?<!\d)(1[6-9]\d{8})(?!\d)", url):
+            t = int(m.group(1))
+            if now - 7 * 86400 < t < now + 30 * 86400:
+                when = time.strftime("%-I:%M %p on %b %-d", time.localtime(t))
+                if t < now:
+                    self.msg_queue.put(("log", f"   This link expired at {when} - copy a fresh one "
+                                               "from the browser (DevTools > Network > m3u8)."))
+                elif t - now < 3600:
+                    self.msg_queue.put(("log", f"   Heads-up: this link expires soon ({when})."))
+                return
+
     @staticmethod
     def _friendly(err: Exception) -> str | None:
         """Turn common yt-dlp errors into plain-English messages."""
@@ -801,6 +840,11 @@ class DownloaderApp:
         if "sign in" in m or "login" in m or "log in" in m or "401" in m or "members" in m:
             return ("This site wants you signed in. Log in to it in your browser, then choose "
                     "that browser under 'Use sign-in from'.")
+        if ("403" in m or "forbidden" in m) and (".m3u8" in m or ".mpd" in m or "hls" in m):
+            return ("The video server refused that stream link (403). Stream links usually only work "
+                    "for a short time, from the same computer and network they were copied on. Copy a "
+                    "fresh .m3u8 link from the browser on this Mac and paste it in right away - or paste "
+                    "the video's page link instead.")
         if "403" in m or "forbidden" in m:
             return ("The site refused the download (403). Try 'Use sign-in from' with the "
                     f"browser you watch it in, and {UPDATE_HINT}.")
@@ -827,6 +871,13 @@ class DownloaderApp:
                 opts["noplaylist"] = True
             else:
                 url = self._normalize_link(url)
+                headers = self._direct_stream_headers(url)
+                if headers:
+                    # A stream link pasted on its own: send the site's address the way a
+                    # browser would, or many video servers refuse it (HTTP 403).
+                    opts = {**opts, "http_headers": {**opts.get("http_headers", {}), **headers}}
+                    self.msg_queue.put(("log", f"   Direct stream link - sending Referer {headers['Referer']}"))
+                    self._direct_expiry_note(url)
 
             try:
                 with self._ydl(opts) as ydl:
