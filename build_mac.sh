@@ -11,7 +11,7 @@ cd "$(dirname "$0")"
 
 APP_NAME="#1 Video App"
 PYVER="3.12"
-LOCAL_BUILD=18          # newer than the last GitHub release, older than the next one
+LOCAL_BUILD=19          # newer than the last GitHub release, older than the next one
 if [ "$(uname -m)" = arm64 ]; then ARCH=arm64; else ARCH=amd64; fi
 
 say()  { printf "\n\033[1;33m==> %s\033[0m\n" "$1"; }
@@ -41,7 +41,7 @@ say "Setting up build tools…"
 [ -d .venv ] || "$PY" -m venv .venv
 V=".venv/bin/python"
 "$V" -m pip install -q -U pip
-"$V" -m pip install -q -U pyinstaller "yt-dlp[default]" pillow certifi libtorrent
+"$V" -m pip install -q -U pyinstaller "yt-dlp[default,curl-cffi]" pillow certifi libtorrent
 echo "yt-dlp $("$V" -m yt_dlp --version)"
 "$V" torrent_tab.py || fail "the torrent engine didn't pass its self-test."
 "$V" make_icon.py
@@ -79,6 +79,7 @@ rm -rf build dist
   --add-binary "ffprobe:." \
   --collect-submodules yt_dlp \
   --collect-all libtorrent \
+  --collect-all curl_cffi \
   --hidden-import torrent_tab \
   --hidden-import convert_tab \
   --hidden-import app_update \

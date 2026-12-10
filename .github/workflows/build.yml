@@ -37,7 +37,7 @@ jobs:
       - name: Install build tools
         run: |
           python -m pip install -U pip
-          python -m pip install pyinstaller "yt-dlp[default]" pillow certifi
+          python -m pip install pyinstaller "yt-dlp[default,curl-cffi]" pillow certifi
           python -m pip install libtorrent
 
       - name: Torrent engine self-test (before packaging)
@@ -85,6 +85,7 @@ jobs:
             --add-binary "ffprobe:." \
             --collect-submodules yt_dlp \
             --collect-all libtorrent \
+            --collect-all curl_cffi \
             --hidden-import torrent_tab \
             --hidden-import convert_tab \
             --add-data "codec_support.json:." \

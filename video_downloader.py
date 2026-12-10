@@ -965,8 +965,9 @@ class DownloaderApp:
                     "fresh .m3u8 link from the browser on this Mac and paste it in right away - or paste "
                     "the video's page link instead.")
         if "403" in m or "forbidden" in m:
-            return ("The site refused the download (403). Try 'Use sign-in from' with the "
-                    f"browser you watch it in, and {UPDATE_HINT}.")
+            return ("The site refused the download (403), even when the app retried as a regular "
+                    "Chrome browser. Try 'Use sign-in from' with the browser you watch it in, "
+                    f"{UPDATE_HINT}, or use the m3u8 link method (Developer Tools > Network).")
         if "geo" in m and "restrict" in m:
             return "This video isn't available in your region."
         if "private video" in m:
@@ -1012,17 +1013,15 @@ class DownloaderApp:
                     self.msg_queue.put(("title", base))
                     self.msg_queue.put(("log", f"   Saving as: {base}.mp4"))
 
-            try:
-                with self._ydl(opts) as ydl:
-                    ydl.download([url])
-            except yt_dlp.utils.DownloadError as e:
+            e, opts = self._download_with_retry(url, opts)
+            if e is not None:
                 if self.cancel_requested:
-                    raise
+                    raise e
                 friendly = self._friendly(e)
                 if friendly and not self._is_unsupported(e):
                     raise FriendlyError(friendly) from e
                 if not self._is_unsupported(e):
-                    raise
+                    raise e
                 # yt-dlp couldn't handle it - dig into the page for the video stream.
                 if "unsupported url" in str(e).lower():
                     self.msg_queue.put(("log", "   Site not recognized - looking for the video stream on the page…"))
@@ -1044,8 +1043,53 @@ class DownloaderApp:
                 self.msg_queue.put(("done", self._friendly(e) or f"Error: {e}"))
 
     # ---------- Stream finder (for sites yt-dlp doesn't know) ----------
-    def _fetch_page(self, url: str) -> str:
-        with yt_dlp.YoutubeDL(self._base_opts()) as ydl:
+    # ---------- Getting past "bot protection" (HTTP 403) ----------
+    @staticmethod
+    def _is_blocked(err: Exception) -> bool:
+        m = str(err).lower()
+        return ("403" in m or "forbidden" in m or "cloudflare" in m
+                or "captcha" in m or "challenge" in m)
+
+    @staticmethod
+    def _with_browser_disguise(opts: dict) -> dict | None:
+        """Same options, but requests look like they come from Chrome (needs curl_cffi)."""
+        try:
+            import curl_cffi  # noqa: F401
+            from yt_dlp.networking.impersonate import ImpersonateTarget
+            return {**opts, "impersonate": ImpersonateTarget.from_str("chrome")}
+        except Exception:  # noqa: BLE001
+            return None
+
+    def _download_with_retry(self, url: str, opts: dict):
+        """Download; if the site blocks it (403), retry once looking like Chrome.
+        Returns (error or None, the options that were used last)."""
+        try:
+            with self._ydl(opts) as ydl:
+                ydl.download([url])
+            return None, opts
+        except yt_dlp.utils.DownloadError as e:
+            if self.cancel_requested or opts.get("impersonate") or not self._is_blocked(e):
+                return e, opts
+            disguised = self._with_browser_disguise(opts)
+            if not disguised:
+                self.msg_queue.put(("log", "   (This build can't retry as a browser - rebuild with the "
+                                           "latest build_mac.sh to add that.)"))
+                return e, opts
+            self.msg_queue.put(("log", "   The site blocked the download (403) - retrying as a "
+                                       "regular Chrome browser…"))
+            try:
+                with self._ydl(disguised) as ydl:
+                    ydl.download([url])
+                self.msg_queue.put(("log", "   Retry as Chrome worked."))
+                return None, disguised
+            except yt_dlp.utils.DownloadError as e2:
+                return e2, disguised
+
+    def _fetch_page(self, url: str, impersonate=None) -> str:
+        page_opts = self._base_opts()
+        if impersonate is not None:
+            page_opts["impersonate"] = impersonate
+        with yt_dlp.YoutubeDL(page_opts) as ydl:
             resp = ydl.urlopen(url)
             data = resp.read(8_000_000)
         return data.decode("utf-8", "replace")
@@ -1117,7 +1161,7 @@ class DownloaderApp:
 
     def _sniff_and_download(self, page_url: str, opts: dict):
         try:
-            page = self._fetch_page(page_url)
+            page = self._fetch_page(page_url, opts.get("impersonate"))
         except Exception as e:  # noqa: BLE001
             raise FriendlyError(self._friendly(e) or f"Couldn't open the page: {e}") from e
 
@@ -1464,6 +1508,8 @@ def main():
     if "--selftest" in sys.argv:            # used by the build to check bundling
         from torrent_tab import selftest
         print(f"video engine: yt-dlp {engine_version()} ({ENGINE_SOURCE}); ffmpeg: {find_ffmpeg()}")
+        disguise = DownloaderApp._with_browser_disguise({})
+        print(f"browser disguise for 403 retries: {'OK' if disguise else 'NOT AVAILABLE'}")
         rc = selftest()
         import convert_tab as ct
         import subprocess as sp
