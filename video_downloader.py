@@ -694,6 +694,13 @@ class DownloaderApp:
             self.status_var.set("That link is already in the queue.")
             self.url_var.set("")
             return
+        if any(it["url"] == url and it["state"] == "done" for it in self.qitems.values()) \
+                and getattr(self, "_dup_warned", None) != url:
+            self._dup_warned = url
+            self.status_var.set("You already downloaded that one - it's in your folder. "
+                                "Press Add again to download it a second time.")
+            return
+        self._dup_warned = None
 
         self._qseq += 1
         iid = f"q{self._qseq}"
@@ -809,6 +816,42 @@ class DownloaderApp:
             site = f"https://{base}/"
         return {"Referer": site, "Origin": site.rstrip("/")}
 
+    SEGMENT_RE = re.compile(r"(/init[-_][^/]*\.(mp4|m4s)$|\.m4s$|/seg[-_]\d+[^/]*$|/chunk[-_]?\d+[^/]*$)", re.I)
+
+    @classmethod
+    def _is_stream_piece(cls, url: str) -> bool:
+        """A single segment / init piece of a stream, not the whole video."""
+        return bool(cls.SEGMENT_RE.search(urlparse(url).path))
+
+    @staticmethod
+    def _stream_file_base(url: str, folder: str) -> str:
+        """A readable name that never collides, e.g. 'Video 029-752-875 720p'.
+        Stream links all end in things like 720p.h265.mp4.m3u8, so without this every
+        720p video got the same name and later ones were skipped as 'already downloaded'."""
+        path = urlparse(url).path
+        ids = re.findall(r"/(\d{2,6})(?=/)", path)
+        # Quality from the file the link points to (e.g. .../720p.h265.mp4.m3u8), not
+        # from the list of available qualities earlier in the link
+        quality = re.search(r"(\d{3,4}p)", path.rsplit("/", 1)[-1]) or \
+            (re.findall(r"(\d{3,4}p)", path) or [None])[-1]
+        quality = quality if isinstance(quality, re.Match) or quality is None else \
+            re.match(r"(\d{3,4}p)", quality)
+        base = "Video " + "-".join(ids[-3:]) if ids else "Stream"
+        if quality:
+            base += " " + quality.group(1)
+        if base == "Stream":
+            base += " " + time.strftime("%Y-%m-%d %H-%M-%S")
+        try:
+            existing = os.listdir(folder)
+        except OSError:
+            existing = []
+        if any(f.startswith(base + ".") for f in existing):
+            n = 2
+            while any(f.startswith(f"{base} {n}.") for f in existing):
+                n += 1
+            base = f"{base} {n}"
+        return base
+
     def _direct_expiry_note(self, url: str):
         """Many stream links carry an expiry time; warn if this one is expired or close."""
         now = time.time()
@@ -817,11 +860,11 @@ class DownloaderApp:
             if now - 7 * 86400 < t < now + 30 * 86400:
                 when = time.strftime("%-I:%M %p on %b %-d", time.localtime(t))
                 if t < now:
-                    self.msg_queue.put(("log", f"   This link expired at {when} - copy a fresh one "
-                                               "from the browser (DevTools > Network > m3u8)."))
-                elif t - now < 3600:
+                    return when                      # expired at `when`
+                if t - now < 3600:
                     self.msg_queue.put(("log", f"   Heads-up: this link expires soon ({when})."))
-                return
+                return None
+        return None
 
     @staticmethod
     def _friendly(err: Exception) -> str | None:
@@ -840,6 +883,9 @@ class DownloaderApp:
         if "sign in" in m or "login" in m or "log in" in m or "401" in m or "members" in m:
             return ("This site wants you signed in. Log in to it in your browser, then choose "
                     "that browser under 'Use sign-in from'.")
+        if "410" in m or " gone" in m:
+            return ("That link has expired (the server says it's gone). Copy a fresh link from the "
+                    "browser, or paste the video's page link instead.")
         if ("403" in m or "forbidden" in m) and (".m3u8" in m or ".mpd" in m or "hls" in m):
             return ("The video server refused that stream link (403). Stream links usually only work "
                     "for a short time, from the same computer and network they were copied on. Copy a "
@@ -877,7 +923,21 @@ class DownloaderApp:
                     # browser would, or many video servers refuse it (HTTP 403).
                     opts = {**opts, "http_headers": {**opts.get("http_headers", {}), **headers}}
                     self.msg_queue.put(("log", f"   Direct stream link - sending Referer {headers['Referer']}"))
-                    self._direct_expiry_note(url)
+                    if self._is_stream_piece(url):
+                        raise FriendlyError(
+                            "That link is only one small piece of the video, not the whole thing. "
+                            "In DevTools > Network, copy the link that ends in .m3u8 instead.")
+                    expired = self._direct_expiry_note(url)
+                    if expired:
+                        raise FriendlyError(
+                            f"This link expired at {expired}. Copy a fresh one from the browser "
+                            "(DevTools > Network > filter m3u8) and paste it in right away - "
+                            "or paste the video's page link instead.")
+                    folder = os.path.dirname(opts.get("outtmpl", "")) or self.folder_var.get()
+                    base = self._stream_file_base(url, folder)
+                    opts["outtmpl"] = os.path.join(folder, base + ".%(ext)s")
+                    self.msg_queue.put(("title", base))
+                    self.msg_queue.put(("log", f"   Saving as: {base}.mp4"))
 
             try:
                 with self._ydl(opts) as ydl:
@@ -1140,7 +1200,11 @@ class DownloaderApp:
                     self._title_sent = True
                     self.msg_queue.put(("title", title))
         elif status == "finished":
-            self.msg_queue.put(("log", f"   downloaded: {os.path.basename(d.get('filename', ''))}"))
+            if d.get("downloaded_bytes") is None and d.get("total_bytes") and not d.get("elapsed"):
+                self.msg_queue.put(("log", f"   already in your folder (skipped): "
+                                           f"{os.path.basename(d.get('filename', ''))}"))
+            else:
+                self.msg_queue.put(("log", f"   downloaded: {os.path.basename(d.get('filename', ''))}"))
 
     def _pp_hook(self, d: dict):
         if d.get("status") == "started":
