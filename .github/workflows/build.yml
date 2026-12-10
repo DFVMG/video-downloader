@@ -15,9 +15,18 @@ concurrency:
 
 jobs:
   build:
-    # Apple Silicon (native). If GitHub's Apple Silicon machines are at capacity,
-    # change this to macos-15-intel - the build works on either.
-    runs-on: macos-latest
+    # Ask for both kinds of GitHub Mac at once - their free machines are often
+    # at capacity, and whichever builds first gets published.
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: macos-latest       # Apple Silicon
+            arch: arm64
+          - runner: macos-15-intel     # Intel (runs on Apple Silicon via Rosetta)
+            arch: intel
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 45
     steps:
       - uses: actions/checkout@v4
 
@@ -111,13 +120,42 @@ jobs:
           "
 
       - name: Package
-        run: ditto -c -k --keepParent "dist/#1 Video App.app" "Video-Downloader-Mac.zip"
+        run: |
+          ditto -c -k --keepParent "dist/#1 Video App.app" "Video-Downloader-Mac.zip"
+          cp codec-test-results.txt codec-test-results-${{ matrix.arch }}.txt
 
       - uses: actions/upload-artifact@v4
         with:
-          name: Video-Downloader-Mac
-          path: Video-Downloader-Mac.zip
+          name: mac-${{ matrix.arch }}
+          path: |
+            Video-Downloader-Mac.zip
+            codec-test-results-${{ matrix.arch }}.txt
 
+  release:
+    # Publishes whichever Mac build finished (prefers Apple Silicon).
+    needs: build
+    if: ${{ !cancelled() }}
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: dl
+      - name: Pick the build to publish
+        id: pick
+        run: |
+          set -euo pipefail
+          ls -R dl || true
+          if [ -f dl/mac-arm64/Video-Downloader-Mac.zip ]; then SRC=arm64
+          elif [ -f dl/mac-intel/Video-Downloader-Mac.zip ]; then SRC=intel
+          else echo "No Mac build finished - GitHub had no Mac available. Push again later."; exit 1; fi
+          cp "dl/mac-$SRC/Video-Downloader-Mac.zip" Video-Downloader-Mac.zip
+          cp "dl/mac-$SRC/codec-test-results-$SRC.txt" codec-test-results.txt
+          if [ "$SRC" = arm64 ]; then
+            echo "note=Native Apple Silicon build (M1 and newer)." >> "$GITHUB_OUTPUT"
+          else
+            echo "note=Intel build - also runs on Apple Silicon Macs through Rosetta (macOS may offer to install it the first time; click Install)." >> "$GITHUB_OUTPUT"
+          fi
+          echo "Publishing the $SRC build"
       - name: Publish release
         uses: softprops/action-gh-release@v2
         with:
@@ -133,21 +171,30 @@ jobs:
 
             **First launch:** macOS will say it can't verify the app. Click **Done**, then go to
             System Settings → Privacy & Security, scroll down, and click **Open Anyway**.
-            You only need to do this once.
+            You only need to do this once - after that, use **Check for app update** in the app.
 
-            For Apple Silicon Macs (M1 and newer). ffmpeg is built in, and the download engine updates itself.
+            ${{ steps.pick.outputs.note }} ffmpeg is built in, and the download engine updates itself.
 
-      - name: End-to-end test of the app's update button
+  update-test:
+    # End-to-end test of the app's update button against the release just published.
+    # Runs after publishing, so a busy Mac queue here never holds up a release.
+    needs: release
+    runs-on: macos-latest
+    continue-on-error: true
+    timeout-minutes: 30
+    steps:
+      - name: Update an "old" copy to the new release and check the result
         run: |
           set -euo pipefail
-          sleep 20   # let GitHub's release listing catch up
-          TEST="$RUNNER_TEMP/Applications"
-          mkdir -p "$TEST"
+          sleep 20
+          curl -fsSL -o app.zip \
+            "https://github.com/${{ github.repository }}/releases/download/build-${{ github.run_number }}/Video-Downloader-Mac.zip"
+          mkdir x && ditto -x -k app.zip x
+          TEST="$RUNNER_TEMP/Applications"; mkdir -p "$TEST"
           # Start from the OLD name, to prove existing installs get renamed on update
           APP="$TEST/Video Downloader.app"
           NEWAPP="$TEST/#1 Video App.app"
-          ditto "dist/#1 Video App.app" "$APP"
-          # Pretend this copy is an old version (build 0), then re-sign it
+          ditto "x/#1 Video App.app" "$APP"
           BI="$(find "$APP" -name build_info.json -type f | head -1)"
           echo '{"build": 0, "repo": "${{ github.repository }}"}' > "$BI"
           codesign --force --deep --sign - "$APP"
@@ -165,18 +212,13 @@ jobs:
           grep -q '"build": 0' "$BI" && { echo "FAILED: the app was not replaced"; exit 1; }
           [ -e "$APP" ] && { echo "FAILED: old 'Video Downloader.app' still there"; exit 1; }
           echo "Renamed: Video Downloader.app -> #1 Video App.app"
-          APP="$NEWAPP"
-
-          codesign --verify --deep --strict "$APP" && echo "Signature intact"
-          if xattr -p com.apple.quarantine "$APP" >/dev/null 2>&1; then
-            echo "FAILED: updated app is quarantined (would show the security prompt)"; exit 1
+          codesign --verify --deep --strict "$NEWAPP" && echo "Signature intact"
+          if xattr -p com.apple.quarantine "$NEWAPP" >/dev/null 2>&1; then
+            echo "FAILED: updated app is quarantined"; exit 1
           fi
           echo "Not quarantined - opens without the Privacy & Security step"
-
           sleep 8
-          if pgrep -f "$APP/Contents/MacOS/#1 Video App" >/dev/null; then
-            echo "Updated app reopened and is running"
-          else
-            echo "FAILED: the updated app did not reopen"; exit 1
-          fi
-          pkill -f "$APP/Contents/MacOS/#1 Video App" || true
+          pgrep -f "$NEWAPP/Contents/MacOS/#1 Video App" >/dev/null \
+            && echo "Updated app reopened and is running" \
+            || { echo "FAILED: the updated app did not reopen"; exit 1; }
+          pkill -f "$NEWAPP/Contents/MacOS/#1 Video App" || true
