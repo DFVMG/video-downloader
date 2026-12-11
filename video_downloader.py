@@ -1397,6 +1397,67 @@ class DownloaderApp:
                     iframes.append(src)
         return media, iframes
 
+    # ---------- Hidden player links (KVS "kt_player", used by many video sites) ----------
+    @staticmethod
+    def _kvs_license_token(license_code: str) -> list[int]:
+        lic = license_code.replace("$", "")
+        values = [int(c) for c in lic]
+        mod = lic.replace("0", "1")
+        center = len(mod) // 2
+        front, back = int(mod[:center + 1]), int(mod[center:])
+        mod = str(4 * abs(front - back))[:center + 1]
+        return [(values[i + off] + cur) % 10
+                for i, cur in enumerate(map(int, mod)) for off in range(4)]
+
+    @staticmethod
+    def _kvs_real_url(video_url: str, license_code: str) -> str:
+        """Undo the player's scrambling of the link ('function/0/https://…')."""
+        if not video_url.startswith("function/0/"):
+            return video_url
+        parsed = urlparse(video_url[len("function/0/"):])
+        if not license_code:
+            return parsed.geturl()
+        token = DownloaderApp._kvs_license_token(license_code)
+        parts = parsed.path.split("/")
+        if len(parts) < 4 or len(parts[3]) < 32:
+            return parsed.geturl()
+        hash_ = parts[3][:32]
+        idx = list(range(32))
+        accum = 0
+        for src in reversed(range(32)):
+            accum += token[src]
+            dest = (src + accum) % 32
+            idx[src], idx[dest] = idx[dest], idx[src]
+        parts[3] = "".join(hash_[i] for i in idx) + parts[3][32:]
+        return parsed._replace(path="/".join(parts)).geturl()
+
+    @staticmethod
+    def _kvs_streams(page: str, base: str) -> list[str]:
+        """Video links from a kt_player setup on the page, best quality first."""
+        text = page.replace("\\/", "/")
+        lic = re.search(r"license_code\s*[:=]\s*['\"](\$?\d+)['\"]", text)
+        lic = lic.group(1) if lic else ""
+        found = []
+        for m in re.finditer(r"(video_(?:alt_)?url\d*)\s*[:=]\s*['\"]([^'\"]+)['\"]", text):
+            key, raw = m.group(1), html.unescape(m.group(2))
+            if "/get_file/" not in raw and not raw.startswith("function/"):
+                continue
+            label = re.search(re.escape(key) + r"_text\s*[:=]\s*['\"]([^'\"]*)['\"]", text)
+            label = label.group(1) if label else ""
+            h = re.search(r"(\d{3,4})p", label + " " + raw)
+            height = int(h.group(1)) if h else (1 if key == "video_url" else 2)
+            try:
+                url = DownloaderApp._kvs_real_url(raw, lic)
+            except (ValueError, IndexError):
+                continue
+            if url.startswith("http") or url.startswith("/"):
+                found.append((height, urljoin(base, url)))
+        out = []
+        for _, u in sorted(found, key=lambda t: -t[0]):
+            if u not in out:
+                out.append(u)
+        return out
+
     def _sniff_and_download(self, page_url: str, opts: dict):
         try:
             page = self._fetch_page(page_url, opts.get("impersonate"), opts.get("cookiesfrombrowser"))
@@ -1407,6 +1468,10 @@ class DownloaderApp:
 
         title = self._page_title(page, page_url)
         media, iframes = self._find_streams(page, page_url)
+        hidden = self._kvs_streams(page, page_url)
+        if hidden:
+            self.msg_queue.put(("log", f"   Found the player's hidden video link ({len(hidden)} quality option(s))."))
+            media = hidden + [m for m in media if "/get_file/" not in m]
         folder = self.folder_var.get()
         origin = "{0.scheme}://{0.netloc}/".format(urlparse(page_url))
 
