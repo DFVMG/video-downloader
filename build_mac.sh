@@ -78,7 +78,9 @@ rm -rf build dist
   --add-binary "ffmpeg:." \
   --add-binary "ffprobe:." \
   --add-binary "ffplay:." \
+  $( [ -x deno/deno ] && echo --add-binary deno/deno:deno ) \
   --collect-submodules yt_dlp \
+  --collect-all yt_dlp_ejs \
   --collect-all libtorrent \
   --collect-all curl_cffi \
   --hidden-import torrent_tab \

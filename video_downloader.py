@@ -245,6 +245,65 @@ UPDATE_HINT = ("click 'Update engine'" if FROZEN
                else 'update yt-dlp: pip install -U "yt-dlp[default]"')
 
 
+def find_deno() -> str | None:
+    """Deno - the JavaScript helper the download engine needs to solve YouTube's puzzles.
+    Bundled inside the app; also found if it's installed on the Mac."""
+    candidates = []
+    if FROZEN and hasattr(sys, "_MEIPASS"):
+        candidates.append(os.path.join(sys._MEIPASS, "deno", "deno"))  # type: ignore[attr-defined]
+    candidates.append(os.path.join(os.path.dirname(os.path.abspath(__file__)), "deno", "deno"))
+    found = shutil.which("deno")
+    if found:
+        candidates.append(found)
+    candidates += [os.path.expanduser("~/.deno/bin/deno"), "/opt/homebrew/bin/deno", "/usr/local/bin/deno"]
+    for c in candidates:
+        if c and os.path.isfile(c):
+            if not os.access(c, os.X_OK):
+                try:
+                    os.chmod(c, 0o755)
+                except OSError:
+                    continue
+            return c
+    return None
+
+
+DENO = find_deno()
+if DENO:   # the engine looks for 'deno' on the PATH
+    os.environ["PATH"] = os.path.dirname(DENO) + os.pathsep + os.environ.get("PATH", "")
+
+
+class EngineLog:
+    """Passes the download engine's warnings into the app's log (once each per download),
+    instead of hiding them - they often explain a slow or failing download."""
+    SKIP = ("falling back on generic", "extracting url", "the url you provided")
+
+    def __init__(self, app):
+        self.app = app
+        self._seen = threading.local()
+
+    def debug(self, msg):
+        pass
+
+    def info(self, msg):
+        pass
+
+    def warning(self, msg):
+        text = re.sub(r"^WARNING:\s*", "", str(msg)).strip()
+        if not text or any(s in text.lower() for s in self.SKIP):
+            return
+        seen = getattr(self._seen, "set", None)
+        key = (getattr(getattr(self.app, "_tl", None), "iid", None), text[:120])
+        if seen is None:
+            seen = self._seen.set = set()
+        if key in seen:
+            return
+        seen.add(key)
+        self.app.msg_queue.put(("log", "   ⚠ " + text[:300]))
+
+    def error(self, msg):
+        pass
+
+
 def find_ffmpeg() -> str | None:
     """Locate ffmpeg. Apps opened from Finder don't get the Terminal's PATH,
     so also check where Homebrew and MacPorts put it."""
@@ -431,6 +490,8 @@ class DownloaderApp:
             self.download_btn.config(state="disabled")
         else:
             self._log(f"Download engine: yt-dlp {engine_version()} ({ENGINE_SOURCE})")
+            self._log("YouTube helper (Deno): " + ("ready" if DENO else
+                      "not found - YouTube downloads may be slow or fail. Update the app to get it."))
             if FROZEN and should_auto_check():
                 # Quietly keep the engine current - sites change often.
                 threading.Thread(target=self._auto_update, daemon=True).start()
@@ -794,7 +855,12 @@ class DownloaderApp:
 
     # ---------- Options ----------
     def _base_opts(self) -> dict:
-        opts = {"quiet": True, "no_warnings": True}
+        opts = {"quiet": True, "no_warnings": False}
+        if not hasattr(self, "_engine_log"):
+            self._engine_log = EngineLog(self)
+        opts["logger"] = self._engine_log
+        if DENO:
+            opts["js_runtimes"] = {"deno": {"path": DENO}}
         if self.ffmpeg_path:
             opts["ffmpeg_location"] = os.path.dirname(self.ffmpeg_path)
         browser = BROWSERS.get(self.browser_var.get())
@@ -2133,6 +2199,29 @@ def main():
         print(f"video engine: yt-dlp {engine_version()} ({ENGINE_SOURCE}); ffmpeg: {find_ffmpeg()}")
         disguise = DownloaderApp._with_browser_disguise({})
         print(f"browser disguise for 403 retries: {'OK' if disguise else 'NOT AVAILABLE'}")
+        deno_ver = ""
+        if DENO:
+            try:
+                import subprocess as _sp
+                deno_ver = _sp.run([DENO, "--version"], capture_output=True, text=True,
+                                   timeout=60).stdout.splitlines()[0]
+            except Exception as _e:  # noqa: BLE001
+                deno_ver = f"won't run: {_e}"
+        try:
+            import yt_dlp_ejs  # noqa: F401
+            ejs = "bundled"
+        except Exception:  # noqa: BLE001
+            ejs = "MISSING"
+        print(f"YouTube helper: deno {DENO or 'MISSING'} ({deno_ver}); challenge scripts (yt-dlp-ejs): {ejs}")
+        if "--youtube" in sys.argv:
+            try:
+                with yt_dlp.YoutubeDL({"quiet": True, "skip_download": True,
+                                       "js_runtimes": {"deno": {"path": DENO}} if DENO else None}) as ydl:
+                    info = ydl.extract_info("https://www.youtube.com/watch?v=jNQXAC9IVRw", download=False)
+                print(f"YouTube test: OK - {len(info.get('formats') or [])} formats, "
+                      f"best {max((f.get('height') or 0) for f in info.get('formats') or [{}])}p")
+            except Exception as _e:  # noqa: BLE001
+                print(f"YouTube test: couldn't check from this machine ({str(_e)[:200]})")
         print(f"auto 403 fixes: browsers found on this Mac = {installed_browsers() or 'none'}; "
               f"engine reload available = {callable(reload_engine)}")
         rc = selftest()

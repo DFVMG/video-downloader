@@ -72,6 +72,15 @@ jobs:
             echo "ffmpeg is not self-contained"; exit 1
           fi
 
+      - name: Get Deno (the JavaScript helper YouTube downloads need)
+        run: |
+          set -euo pipefail
+          if [ "$(uname -m)" = arm64 ]; then D=deno-aarch64-apple-darwin; else D=deno-x86_64-apple-darwin; fi
+          curl -fsSL --retry 3 -o deno.zip "https://github.com/denoland/deno/releases/latest/download/$D.zip"
+          mkdir -p deno && unzip -o -q deno.zip -d deno && chmod +x deno/deno
+          deno/deno --version
+          python -c "import yt_dlp_ejs; print('yt-dlp-ejs', yt_dlp_ejs.__file__)" || python -m pip install yt-dlp-ejs
+
       - name: Get the AI upscaler (Real-ESRGAN, optional)
         continue-on-error: true
         run: |
@@ -121,7 +130,9 @@ jobs:
             --add-binary "ffmpeg:." \
             --add-binary "ffprobe:." \
             --add-binary "ffplay:." \
+            --add-binary "deno/deno:deno" \
             --collect-submodules yt_dlp \
+            --collect-all yt_dlp_ejs \
             --collect-all libtorrent \
             --collect-all curl_cffi \
             --hidden-import torrent_tab \
@@ -142,7 +153,7 @@ jobs:
 
       - name: Self-test inside the packaged app
         run: |
-          "dist/#1 Video App.app/Contents/MacOS/#1 Video App" --selftest
+          "dist/#1 Video App.app/Contents/MacOS/#1 Video App" --selftest --youtube
 
       - name: Smoke test (app opens and stays open)
         run: |
