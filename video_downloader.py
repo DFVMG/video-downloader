@@ -59,6 +59,20 @@ def _load_engine():
 yt_dlp, ENGINE_SOURCE = _load_engine()
 
 
+def reload_engine() -> bool:
+    """Switch to a freshly downloaded engine without reopening the app.
+    Only call this when no other download is running."""
+    global yt_dlp, ENGINE_SOURCE
+    while ENGINE_PATH in sys.path:
+        sys.path.remove(ENGINE_PATH)
+    _drop_yt_dlp_modules()
+    engine, source = _load_engine()
+    if engine is None:
+        return False
+    yt_dlp, ENGINE_SOURCE = engine, source
+    return True
+
+
 def engine_version() -> str:
     try:
         return yt_dlp.version.__version__  # type: ignore[union-attr]
@@ -198,6 +212,29 @@ IFRAME_SKIP = ("doubleclick", "googletag", "googlesyndication", "facebook.com/pl
 
 
 FROZEN = getattr(sys, "frozen", False)   # True when running as the packaged .app
+BROWSER_APPS = (   # (cookie name, app bundles that mean it's installed) - Firefox first: no Keychain prompt
+    ("firefox", ("Firefox.app",)),
+    ("chrome", ("Google Chrome.app",)),
+    ("brave", ("Brave Browser.app",)),
+    ("edge", ("Microsoft Edge.app",)),
+    ("opera", ("Opera.app",)),
+)
+BROWSER_NAMES = {"firefox": "Firefox", "chrome": "Chrome", "brave": "Brave", "edge": "Edge",
+                 "opera": "Opera", "safari": "Safari"}
+
+
+def installed_browsers() -> list[str]:
+    """Browsers on this Mac whose sign-in the app can borrow, best first."""
+    roots = ("/Applications", os.path.expanduser("~/Applications"))
+    found = [name for name, apps in BROWSER_APPS
+             if any(os.path.isdir(os.path.join(r, a)) for r in roots for a in apps)]
+    safari = os.path.expanduser(
+        "~/Library/Containers/com.apple.Safari/Data/Library/Cookies/Cookies.binarycookies")
+    if os.access(safari, os.R_OK):      # readable only if the app has Full Disk Access
+        found.append("safari")
+    return found
+
+
 UPDATE_HINT = ("click 'Update engine'" if FROZEN
                else 'update yt-dlp: pip install -U "yt-dlp[default]"')
 
@@ -1074,6 +1111,11 @@ class DownloaderApp:
                     self.msg_queue.put(("log", f"   Saving as: {base}.mp4"))
 
             e, opts = self._download_with_retry(url, opts)
+            if e is not None and not self.cancel_requested and self._is_blocked(e):
+                e, opts = self._auto_unblock(url, opts, e)
+                if e is None:
+                    self.msg_queue.put(("done", "Cancelled." if self.cancel_requested else "Finished!"))
+                    return
             if e is not None:
                 if self.cancel_requested:
                     raise e
@@ -1091,7 +1133,16 @@ class DownloaderApp:
                     self.msg_queue.put(("log", "   Tip: click 'Update engine', then quit and reopen the app. "
                                                "Meanwhile, looking for the stream on the page…"))
                 self.sniff_broken_extractor = "unsupported url" not in str(e).lower()
-                self._sniff_and_download(url, opts)
+                try:
+                    self._sniff_and_download(url, opts)
+                except FriendlyError as fe:
+                    if not getattr(fe, "blocked", False) or self.cancel_requested:
+                        raise
+                    self.msg_queue.put(("log", "   The page itself refused the app (403) - trying the automatic fixes…"))
+                    e2, _ = self._auto_unblock(url, opts, fe)
+                    if e2 is not None:
+                        raise (e2 if isinstance(e2, FriendlyError)
+                               else FriendlyError(self._friendly(e2) or str(e2))) from None
 
             self.msg_queue.put(("done", "Cancelled." if self.cancel_requested else "Finished!"))
         except FriendlyError as e:
@@ -1145,10 +1196,137 @@ class DownloaderApp:
             except yt_dlp.utils.DownloadError as e2:
                 return e2, disguised
 
-    def _fetch_page(self, url: str, impersonate=None) -> str:
+    # ---------- Automatic 403 fixes (what the user would otherwise do by hand) ----------
+    def _try_download(self, url: str, opts: dict):
+        try:
+            with self._ydl(opts) as ydl:
+                ydl.download([url])
+            return None
+        except yt_dlp.utils.DownloadError as e:
+            return e
+
+    @staticmethod
+    def _cookie_problem(err: Exception) -> bool:
+        m = str(err).lower()
+        return any(w in m for w in ("cookie", "keychain", "decrypt", "operation not permitted",
+                                    "could not find", "permission denied", "database is locked"))
+
+    def _engine_refresh(self) -> bool:
+        """Step 1: get the newest download engine and switch to it right away (if nothing
+        else is downloading). True when a newer engine is now in use."""
+        now = time.time()
+        if now - getattr(DownloaderApp, "_last_engine_try", 0) < 3600:
+            return False
+        DownloaderApp._last_engine_try = now
+        self.msg_queue.put(("log", "   Auto-fix 1: checking for a newer download engine…"))
+        try:
+            before = engine_version()
+            updated, msg = update_engine()
+        except Exception:  # noqa: BLE001 - offline etc.
+            self.msg_queue.put(("log", "      couldn't check (offline?) - skipping."))
+            return False
+        pending = ""
+        if os.path.isfile(ENGINE_PATH + ".version"):
+            with open(ENGINE_PATH + ".version") as f:
+                pending = f.read().strip()
+        if not updated and not (pending and _ver_tuple(pending) > _ver_tuple(before)):
+            self.msg_queue.put(("log", f"      engine is already the newest ({before})."))
+            return False
+        if len(self._active_ids()) > 1:
+            self.msg_queue.put(("log", "      newer engine downloaded - it switches on when the other "
+                                       "downloads finish or the app reopens."))
+            return False
+        if reload_engine() and engine_version() != before:
+            self.msg_queue.put(("log", f"      switched to engine {engine_version()}."))
+            return True
+        return False
+
+    def _auto_unblock(self, url: str, opts: dict, err: Exception):
+        """The site refused (403) even as Chrome. Do the manual fixes automatically:
+        newer engine, the sign-in from each browser on this Mac, then dig the video link
+        out of the page (like DevTools > Network) and download it with the page as Referer.
+        Returns (error or None, options used)."""
+        def disguise(o):
+            return self._with_browser_disguise(o) or o
+
+        # 1) newer engine
+        if self._engine_refresh() and not self.cancel_requested:
+            for o in (opts, disguise(opts)):
+                e = self._try_download(url, o)
+                if e is None:
+                    self.msg_queue.put(("log", "   The newer engine worked."))
+                    return None, o
+                if self._is_unsupported(e):
+                    break                     # page isn't a known site - go dig in the page
+                if not self._is_blocked(e):
+                    return e, o
+                err = e
+
+        # 2) sign-in from each browser, looking like Chrome
+        chosen = (opts.get("cookiesfrombrowser") or (None,))[0]
+        browsers = [b for b in installed_browsers() if b != chosen]
+        cookie_opts = []          # options whose cookies loaded fine - reused for step 3
+        if chosen:
+            cookie_opts.append(disguise(opts))
+        if browsers:
+            self.msg_queue.put(("log", "   Auto-fix 2: trying the sign-in from your browsers ("
+                                       + ", ".join(BROWSER_NAMES[b] for b in browsers) + ")…"))
+            if any(b in ("chrome", "brave", "edge", "opera") for b in browsers):
+                self.msg_queue.put(("log", "      if your Mac asks for Keychain access, click 'Always Allow'."))
+        for b in browsers:
+            if self.cancel_requested:
+                return err, opts
+            o = disguise({**opts, "cookiesfrombrowser": (b,)})
+            e = self._try_download(url, o)
+            if e is None:
+                self.msg_queue.put(("log", f"   Worked with your {BROWSER_NAMES[b]} sign-in. Tip: set "
+                                           f"'Use sign-in from' to {BROWSER_NAMES[b]} to skip these steps."))
+                return None, o
+            if self._cookie_problem(e) and not self._is_blocked(e):
+                self.msg_queue.put(("log", f"      couldn't read {BROWSER_NAMES[b]}'s sign-in - skipping."))
+                continue
+            cookie_opts.append(o)
+            if self._is_unsupported(e):
+                break                         # cookies load, site just isn't known - step 3
+            if not self._is_blocked(e):
+                return e, o
+            self.msg_queue.put(("log", f"      {BROWSER_NAMES[b]}: still refused."))
+            err = e
+
+        # 3) find the video link inside the page and download that directly
+        if self.cancel_requested:
+            return err, opts
+        self.msg_queue.put(("log", "   Auto-fix 3: looking inside the page for the video link…"))
+        for o in [disguise(opts)] + cookie_opts:
+            if self.cancel_requested:
+                break
+            try:
+                self._sniff_and_download(url, o)
+                return None, o
+            except FriendlyError as fe:
+                last = str(fe)
+                if "drm" in last.lower():
+                    return FriendlyError(last), o
+                continue
+            except Exception as e:  # noqa: BLE001
+                err = e
+                continue
+        tried = ["a newer engine check", "the Chrome disguise"]
+        if browsers or chosen:
+            tried.append("your browser sign-ins")
+        tried.append("pulling the video link out of the page")
+        return FriendlyError(
+            "The site still refused the download after the app tried " + ", ".join(tried[:-1]) +
+            " and " + tried[-1] + ". Open the video in your browser and play it for a few seconds "
+            "(some sites only allow it after that), then try again. If it still fails, the site is "
+            "blocking downloads outright."), opts
+
+    def _fetch_page(self, url: str, impersonate=None, cookies=None) -> str:
         page_opts = self._base_opts()
         if impersonate is not None:
             page_opts["impersonate"] = impersonate
+        if cookies:
+            page_opts["cookiesfrombrowser"] = cookies
         with yt_dlp.YoutubeDL(page_opts) as ydl:
             resp = ydl.urlopen(url)
             data = resp.read(8_000_000)
@@ -1221,9 +1399,11 @@ class DownloaderApp:
 
     def _sniff_and_download(self, page_url: str, opts: dict):
         try:
-            page = self._fetch_page(page_url, opts.get("impersonate"))
+            page = self._fetch_page(page_url, opts.get("impersonate"), opts.get("cookiesfrombrowser"))
         except Exception as e:  # noqa: BLE001
-            raise FriendlyError(self._friendly(e) or f"Couldn't open the page: {e}") from e
+            fe = FriendlyError(self._friendly(e) or f"Couldn't open the page: {e}")
+            fe.blocked = self._is_blocked(e)
+            raise fe from e
 
         title = self._page_title(page, page_url)
         media, iframes = self._find_streams(page, page_url)
@@ -1588,6 +1768,8 @@ def main():
         print(f"video engine: yt-dlp {engine_version()} ({ENGINE_SOURCE}); ffmpeg: {find_ffmpeg()}")
         disguise = DownloaderApp._with_browser_disguise({})
         print(f"browser disguise for 403 retries: {'OK' if disguise else 'NOT AVAILABLE'}")
+        print(f"auto 403 fixes: browsers found on this Mac = {installed_browsers() or 'none'}; "
+              f"engine reload available = {callable(reload_engine)}")
         rc = selftest()
         import convert_tab as ct
         import subprocess as sp
