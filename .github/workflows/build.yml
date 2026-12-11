@@ -64,6 +64,31 @@ jobs:
             echo "ffmpeg is not self-contained"; exit 1
           fi
 
+      - name: Get the AI upscaler (Real-ESRGAN, optional)
+        continue-on-error: true
+        run: |
+          set -uo pipefail
+          mkdir -p realesrgan
+          if curl -fsSL --retry 3 -o resr.zip \
+            "https://github.com/xinntao/Real-ESRGAN/releases/download/v0.2.5.0/realesrgan-ncnn-vulkan-20220424-macos.zip"; then
+            mkdir -p x_resr && unzip -o -q resr.zip -d x_resr
+            BIN=$(find x_resr -type f -name realesrgan-ncnn-vulkan | head -1)
+            MOD=$(find x_resr -type d -name models | head -1)
+            if [ -n "$BIN" ] && [ -n "$MOD" ]; then
+              cp "$BIN" realesrgan/ && chmod +x realesrgan/realesrgan-ncnn-vulkan
+              mkdir -p realesrgan/models && cp "$MOD"/* realesrgan/models/
+              file realesrgan/realesrgan-ncnn-vulkan; otool -L realesrgan/realesrgan-ncnn-vulkan | head -20
+              ls -la realesrgan/models
+            fi
+          fi
+          if [ ! -x realesrgan/realesrgan-ncnn-vulkan ]; then
+            echo "AI upscaler not available - the app will offer Standard only"; rm -rf realesrgan
+          fi
+
+      - name: Upscaler self-test (before packaging)
+        run: |
+          python upscale_tab.py --selftest "$PWD/ffmpeg"
+
       - name: Test-encode every format/codec combination
         run: |
           python convert_tab.py --matrix "$PWD/ffmpeg" codec_support.json codec-test-results.txt
@@ -76,6 +101,10 @@ jobs:
       - name: Build the app
         run: |
           set -euo pipefail
+          AI_ARGS=()
+          if [ -x realesrgan/realesrgan-ncnn-vulkan ]; then
+            AI_ARGS=(--add-binary "realesrgan/realesrgan-ncnn-vulkan:realesrgan" --add-data "realesrgan/models:realesrgan/models")
+          fi
           pyinstaller --noconfirm --clean --log-level WARN \
             --windowed \
             --name "#1 Video App" \
@@ -96,6 +125,8 @@ jobs:
             --hidden-import clips_tab \
             --hidden-import inline_player \
             --hidden-import audio_meter \
+            --hidden-import upscale_tab \
+            ${AI_ARGS[@]+"${AI_ARGS[@]}"} \
             --collect-data certifi \
             video_downloader.py
           codesign --force --deep --sign - "dist/#1 Video App.app"

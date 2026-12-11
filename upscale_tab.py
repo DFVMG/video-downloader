@@ -1,0 +1,756 @@
+"""
+Upscale tab for #1 Video App - make older, low-resolution videos bigger and crisper.
+
+Two methods:
+  * Standard (fast): ffmpeg filters - deinterlace, clean up grain/blockiness,
+    remove banding, enlarge with Lanczos, then contrast-adaptive sharpening.
+  * AI (slow, best): Real-ESRGAN (realesrgan-ncnn-vulkan, runs on the Mac's GPU)
+    redraws each frame at 2-4x, then the result is resized to the exact target.
+    If the AI tool can't run on this Mac, the app falls back to Standard.
+
+Run directly to self-test (headless):
+    python upscale_tab.py --selftest /path/to/ffmpeg
+"""
+
+import io
+import json
+import math
+import os
+import queue
+import shutil
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+
+try:  # the UI part is optional so the self-test can run headless
+    import tkinter as tk
+    from tkinter import ttk, filedialog, messagebox
+except Exception:  # noqa: BLE001
+    tk = ttk = filedialog = messagebox = None
+
+from convert_tab import available_encoders, run_ffmpeg
+
+VIDEO_EXTS = (".mp4", ".mkv", ".mov", ".m4v", ".avi", ".wmv", ".flv", ".webm", ".mpg", ".mpeg",
+              ".ts", ".m2ts", ".mts", ".3gp", ".vob", ".ogv", ".divx", ".dv", ".asf", ".rm", ".rmvb")
+
+SIZES = (("2× (double the size)", "x2"), ("720p HD", 720), ("1080p Full HD", 1080),
+         ("1440p", 1440), ("4K (2160p)", 2160))
+METHODS = (("Standard (fast)", "standard"),
+           ("AI – real footage (slow, best)", "ai_real"),
+           ("AI – cartoons & animation", "ai_anime"))
+CLEANUPS = (("Off", "off"), ("Light", "light"), ("Strong (slower)", "strong"))
+SHARPENS = (("Off", "off"), ("Light", "light"), ("Medium", "medium"), ("Strong", "strong"))
+AUDIO_COPY_OK = {"aac", "mp3", "ac3", "eac3", "alac"}
+AI_CHUNK = 48          # frames handled per AI round (keeps temporary disk use small)
+
+
+# ---------------------------------------------------------------------------
+# Probing and planning
+# ---------------------------------------------------------------------------
+def find_ffprobe(ffmpeg: str) -> str:
+    fp = os.path.join(os.path.dirname(ffmpeg), "ffprobe")
+    return fp if os.path.exists(fp) else (shutil.which("ffprobe") or fp)
+
+
+def probe(ffprobe: str, path: str) -> dict:
+    info = {"width": 0, "height": 0, "sar": 1.0, "fps": "30/1", "fps_f": 30.0, "duration": 0.0,
+            "frames": 0, "acodec": None, "has_video": False}
+    try:
+        out = subprocess.run(
+            [ffprobe, "-v", "error", "-show_entries",
+             "stream=codec_type,codec_name,width,height,sample_aspect_ratio,avg_frame_rate,"
+             "r_frame_rate,nb_frames,disposition:format=duration", "-of", "json", path],
+            capture_output=True, text=True, timeout=60).stdout
+        data = json.loads(out or "{}")
+    except Exception:  # noqa: BLE001
+        return info
+    info["duration"] = float((data.get("format") or {}).get("duration") or 0)
+    for s in data.get("streams", []):
+        if s.get("codec_type") == "video" and not info["has_video"] \
+                and not (s.get("disposition") or {}).get("attached_pic"):
+            info["has_video"] = True
+            info["width"], info["height"] = int(s.get("width") or 0), int(s.get("height") or 0)
+            num, _, den = (s.get("sample_aspect_ratio") or "1:1").partition(":")
+            try:
+                sar = float(num) / float(den)
+                info["sar"] = sar if 0.2 < sar < 5 else 1.0
+            except (ValueError, ZeroDivisionError):
+                info["sar"] = 1.0
+            for key in ("avg_frame_rate", "r_frame_rate"):
+                n, _, d = (s.get(key) or "0/1").partition("/")
+                try:
+                    f = float(n) / float(d or 1)
+                except (ValueError, ZeroDivisionError):
+                    f = 0
+                if 1 <= f <= 240:
+                    info["fps"], info["fps_f"] = f"{int(n)}/{int(d or 1)}", f
+                    break
+            try:
+                info["frames"] = int(s.get("nb_frames") or 0)
+            except ValueError:
+                info["frames"] = 0
+        elif s.get("codec_type") == "audio" and info["acodec"] is None:
+            info["acodec"] = s.get("codec_name")
+    return info
+
+
+def target_size(info: dict, size) -> tuple[int, int]:
+    """Output width/height for a size choice, keeping the picture's shape."""
+    w, h = info["width"], info["height"]
+    if not w or not h:
+        return 0, 0
+    dar = w * info.get("sar", 1.0) / h
+    for std in (16 / 9, 4 / 3, 1.0, 21 / 9):          # 854x480 is really 16:9 -> 1920x1080
+        if abs(dar - std) / std < 0.012:
+            dar = std
+            break
+    out_h = h * 2 if size == "x2" else int(size)
+    out_h = min(4320, out_h - out_h % 2)
+    out_w = int(round(out_h * dar / 2)) * 2
+    return out_w, out_h
+
+
+def output_path(src: str, out_h: int, folder: str | None = None) -> str:
+    base = os.path.splitext(os.path.basename(src))[0]
+    folder = folder or os.path.dirname(src)
+    label = "4K" if out_h >= 2160 else f"{out_h}p"
+    cand = os.path.join(folder, f"{base} - {label} upscaled.mp4")
+    n = 2
+    while os.path.exists(cand):
+        cand = os.path.join(folder, f"{base} - {label} upscaled {n}.mp4")
+        n += 1
+    return cand
+
+
+def pre_filters(cleanup: str) -> list[str]:
+    """Clean-up done at the original size (cheaper and better than after enlarging)."""
+    f = ["bwdif=mode=send_frame:parity=auto:deint=interlaced"]   # only touches interlaced frames
+    if cleanup == "light":
+        f += ["hqdn3d=2:1.5:4:3", "gradfun=1.2:16"]
+    elif cleanup == "strong":
+        f += ["nlmeans=s=3:p=7:r=11", "gradfun=1.5:16"]
+    return f
+
+
+def sharpen_filters(sharpen: str) -> list[str]:
+    return {"off": [], "light": ["cas=0.35"], "medium": ["cas=0.6"],
+            "strong": ["cas=0.85", "unsharp=3:3:0.3:3:3:0"]}.get(sharpen, [])
+
+
+def scale_filter(w: int, h: int) -> list[str]:
+    return [f"scale={w}:{h}:flags=lanczos+accurate_rnd+full_chroma_int+full_chroma_inp", "setsar=1"]
+
+
+def video_encode_args(encoders: set[str], h: int) -> list[str]:
+    if h > 1080 and "libx265" in encoders:
+        return ["-c:v", "libx265", "-crf", "19", "-preset", "medium", "-tag:v", "hvc1",
+                "-x265-params", "log-level=error", "-pix_fmt", "yuv420p"]
+    if "libx264" in encoders:
+        return ["-c:v", "libx264", "-crf", "17", "-preset", "slow", "-tune", "film", "-pix_fmt", "yuv420p"]
+    mbps = max(6, int(12 * (h / 1080) ** 2))
+    for enc in (("hevc_videotoolbox", ["-tag:v", "hvc1"]) if h > 1080 else ("h264_videotoolbox", []),
+                ("h264_videotoolbox", [])):
+        if enc[0] in encoders:
+            return ["-c:v", enc[0], "-b:v", f"{mbps}M", *enc[1], "-pix_fmt", "yuv420p"]
+    return ["-c:v", "mpeg4", "-q:v", "2", "-pix_fmt", "yuv420p"]
+
+
+def audio_args(acodec: str | None) -> list[str]:
+    if not acodec:
+        return []
+    if acodec in AUDIO_COPY_OK:
+        return ["-c:a", "copy"]
+    return ["-c:a", "aac", "-b:a", "256k"]
+
+
+def standard_command(ffmpeg, src, dst, info, w, h, cleanup, sharpen, encoders) -> list[str]:
+    vf = ",".join(pre_filters(cleanup) + scale_filter(w, h) + sharpen_filters(sharpen)
+                  + ["format=yuv420p"])
+    return [ffmpeg, "-hide_banner", "-y", "-i", src, "-map", "0:v:0", "-map", "0:a:0?",
+            "-vf", vf, *video_encode_args(encoders, h), *audio_args(info["acodec"]),
+            "-movflags", "+faststart", "-progress", "pipe:1", "-nostats", dst]
+
+
+# ---------------------------------------------------------------------------
+# AI upscaler (Real-ESRGAN, ncnn/Vulkan build that runs on the Mac's GPU)
+# ---------------------------------------------------------------------------
+AI_BIN = "realesrgan-ncnn-vulkan"
+
+
+def find_ai() -> tuple[str, str] | None:
+    """(program, models folder) of the bundled AI upscaler, or None."""
+    roots = []
+    if getattr(sys, "_MEIPASS", None):
+        roots.append(sys._MEIPASS)
+    roots += [os.path.dirname(os.path.abspath(sys.executable)),
+              os.path.dirname(os.path.abspath(__file__)), os.getcwd()]
+    for r in roots:
+        for d in (os.path.join(r, "realesrgan"), r):
+            exe, models = os.path.join(d, AI_BIN), os.path.join(d, "models")
+            if os.path.isfile(exe) and os.path.isdir(models):
+                if not os.access(exe, os.X_OK):
+                    try:
+                        os.chmod(exe, 0o755)
+                    except OSError:
+                        pass
+                return exe, models
+    exe = shutil.which(AI_BIN)
+    if exe and os.path.isdir(os.path.join(os.path.dirname(exe), "models")):
+        return exe, os.path.join(os.path.dirname(exe), "models")
+    return None
+
+
+def ai_model(method: str, factor: float) -> tuple[str, int]:
+    if method == "ai_anime":
+        s = 2 if factor <= 2 else (3 if factor <= 3 else 4)
+        return "realesr-animevideov3", s
+    return "realesrgan-x4plus", 4
+
+
+def run_ai_dir(ai, indir, outdir, model, scale, timeout=None) -> tuple[bool, str]:
+    exe, models = ai
+    try:
+        p = subprocess.run([exe, "-i", indir, "-o", outdir, "-n", model, "-s", str(scale),
+                            "-m", models, "-f", "png"],
+                           capture_output=True, text=True, timeout=timeout)
+    except Exception as e:  # noqa: BLE001
+        return False, str(e)
+    made = [f for f in os.listdir(outdir) if f.endswith(".png")] if os.path.isdir(outdir) else []
+    wanted = [f for f in os.listdir(indir) if f.endswith(".png")]
+    if p.returncode != 0 or len(made) < len(wanted):
+        err = (p.stderr or p.stdout or "").strip().splitlines()
+        return False, (err[-1] if err else f"AI upscaler stopped (code {p.returncode})")
+    return True, ""
+
+
+class AIUnavailable(Exception):
+    pass
+
+
+def ai_upscale(ffmpeg, src, dst, info, w, h, method, cleanup, sharpen, encoders, ai,
+               on_progress=None, is_cancelled=None, ai_timeout=None) -> tuple[bool, str]:
+    """Upscale a video frame-by-frame with Real-ESRGAN, in small rounds so it never needs
+    much disk space. Raises AIUnavailable if the AI tool can't run at all."""
+    factor = h / max(1, info["height"])
+    model, scale = ai_model(method, factor)
+    fps, fps_f = info["fps"], info["fps_f"]
+    total = info["frames"] or max(1, int(math.ceil(info["duration"] * fps_f)))
+    tmp = tempfile.mkdtemp(prefix="upscale-")
+    indir, outdir = os.path.join(tmp, "in"), os.path.join(tmp, "out")
+    pre = ",".join(pre_filters("light" if cleanup == "strong" else cleanup) + [f"fps={fps}"])
+    post = ",".join(scale_filter(w, h) + sharpen_filters("light" if sharpen == "off" else sharpen)
+                    + ["format=yuv420p"])
+    venc = video_encode_args(encoders, h)
+    segments, done, start = [], 0, time.time()
+    try:
+        while done < total:
+            if is_cancelled and is_cancelled():
+                return False, "Cancelled."
+            for d in (indir, outdir):
+                shutil.rmtree(d, ignore_errors=True)
+                os.makedirs(d)
+            t0 = done / fps_f
+            r = subprocess.run([ffmpeg, "-v", "error", "-y", "-ss", f"{t0:.6f}", "-i", src,
+                                "-map", "0:v:0", "-vf", pre, "-frames:v", str(AI_CHUNK),
+                                os.path.join(indir, "%08d.png")], capture_output=True, text=True)
+            n = len([f for f in os.listdir(indir) if f.endswith(".png")])
+            if n == 0:
+                if r.returncode != 0 and not segments:
+                    return False, (r.stderr.strip().splitlines() or ["couldn't read the video"])[-1]
+                break
+            ok, err = run_ai_dir(ai, indir, outdir, model, scale, ai_timeout)
+            if not ok:
+                if not segments:
+                    raise AIUnavailable(err)
+                return False, f"AI upscaler stopped part-way: {err}"
+            seg = os.path.join(tmp, f"seg{len(segments):05d}.mkv")
+            r = subprocess.run([ffmpeg, "-v", "error", "-y", "-framerate", fps,
+                                "-i", os.path.join(outdir, "%08d.png"), "-vf", post, *venc, seg],
+                               capture_output=True, text=True)
+            if r.returncode != 0:
+                return False, (r.stderr.strip().splitlines() or ["encoding failed"])[-1]
+            segments.append(seg)
+            done += n
+            if on_progress:
+                rate = done / max(0.001, time.time() - start)
+                left = (total - done) / rate if rate > 0 else 0
+                on_progress(min(99.0, done / total * 100), left)
+            if n < AI_CHUNK:
+                break
+        lst = os.path.join(tmp, "list.txt")
+        with open(lst, "w") as f:
+            for s in segments:
+                f.write(f"file '{s}'\n")
+        r = subprocess.run([ffmpeg, "-v", "error", "-y", "-f", "concat", "-safe", "0", "-i", lst,
+                            "-i", src, "-map", "0:v:0", "-map", "1:a:0?", "-c:v", "copy",
+                            *audio_args(info["acodec"]), "-movflags", "+faststart", dst],
+                           capture_output=True, text=True)
+        if r.returncode != 0:
+            return False, (r.stderr.strip().splitlines() or ["joining failed"])[-1]
+        return True, ""
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
+# ---------------------------------------------------------------------------
+# Before/after preview of one frame
+# ---------------------------------------------------------------------------
+PREVIEW_W, PREVIEW_H = 420, 280
+
+
+def _grab_png(cmd) -> bytes:
+    r = subprocess.run(cmd, capture_output=True, timeout=180)
+    if r.returncode != 0 or not r.stdout:
+        raise RuntimeError((r.stderr.decode("utf-8", "replace").strip().splitlines()
+                            or ["couldn't read a frame"])[-1])
+    return r.stdout
+
+
+def preview_pair(ffmpeg, src, info, w, h, method, cleanup, sharpen, ai) -> tuple[bytes, bytes, str]:
+    """PNG bytes of the same close-up: plainly enlarged vs. upscaled. Also a note."""
+    at = f"{max(0.0, info['duration'] / 3):.3f}"
+    cw, ch = min(w, PREVIEW_W), min(h, PREVIEW_H)
+    crop = f"crop={cw}:{ch}:(iw-{cw})/2:(ih-{ch})/2"
+    out = ["-frames:v", "1", "-f", "image2pipe", "-vcodec", "png", "-"]
+    before = _grab_png([ffmpeg, "-v", "error", "-ss", at, "-i", src, "-map", "0:v:0", "-vf",
+                        f"scale={w}:{h}:flags=bicubic,setsar=1,{crop}", *out])
+    note = ""
+    if method.startswith("ai") and ai:
+        tmp = tempfile.mkdtemp(prefix="upscale-prev-")
+        try:
+            indir, outdir = os.path.join(tmp, "in"), os.path.join(tmp, "out")
+            os.makedirs(indir), os.makedirs(outdir)
+            frame = os.path.join(indir, "00000001.png")
+            pre = ",".join(pre_filters("light" if cleanup == "strong" else cleanup))
+            subprocess.run([ffmpeg, "-v", "error", "-y", "-ss", at, "-i", src, "-map", "0:v:0",
+                            "-vf", pre, "-frames:v", "1", frame], capture_output=True, timeout=120)
+            model, scale = ai_model(method, h / max(1, info["height"]))
+            ok, err = run_ai_dir(ai, indir, outdir, model, scale, timeout=300)
+            if ok:
+                post = ",".join(scale_filter(w, h) + sharpen_filters("light" if sharpen == "off" else sharpen) + [crop])
+                after = _grab_png([ffmpeg, "-v", "error", "-i", os.path.join(outdir, "00000001.png"),
+                                   "-vf", post, *out])
+                return before, after, note
+            note = f"The AI upscaler can't run on this Mac ({err}), so this shows Standard."
+        finally:
+            shutil.rmtree(tmp, ignore_errors=True)
+    elif method.startswith("ai"):
+        note = "The AI upscaler isn't included in this build, so this shows Standard."
+    vf = ",".join(pre_filters(cleanup) + scale_filter(w, h) + sharpen_filters(sharpen) + [crop])
+    after = _grab_png([ffmpeg, "-v", "error", "-ss", at, "-i", src, "-map", "0:v:0", "-vf", vf, *out])
+    return before, after, note
+
+
+def _fmt_eta(sec: float) -> str:
+    sec = int(sec)
+    if sec >= 3600:
+        return f"{sec // 3600} h {sec % 3600 // 60} min"
+    if sec >= 60:
+        return f"{sec // 60} min"
+    return f"{sec} s"
+
+
+# ---------------------------------------------------------------------------
+# The tab
+# ---------------------------------------------------------------------------
+class UpscaleTab:
+    def __init__(self, parent, ffmpeg: str | None, load_setting, save_setting):
+        self.parent = parent
+        self.ffmpeg = ffmpeg
+        self.ffprobe = find_ffprobe(ffmpeg) if ffmpeg else None
+        self.load_setting, self.save_setting = load_setting, save_setting
+        self.encoders = available_encoders(ffmpeg) if ffmpeg else set()
+        self.ai = find_ai()
+        self.msgs: "queue.Queue[tuple]" = queue.Queue()
+        self.worker = None
+        self.cancel = False
+        self.files: dict[str, dict] = {}       # iid -> {"path", "info"}
+        self._imgs = []
+        self._build()
+        if not ffmpeg:
+            self._status("ffmpeg isn't available, so upscaling is turned off.")
+            self.start_btn.config(state="disabled")
+        self.parent.after(150, self._poll)
+
+    # ----- UI -----
+    def _combo(self, parent, label, choices, key, default, row, col):
+        ttk.Label(parent, text=label).grid(row=row, column=col, sticky="w", padx=(0, 4), pady=3)
+        names = [n for n, _ in choices]
+        var = tk.StringVar(value=self.load_setting(key, default) if self.load_setting(key, default) in names else default)
+        cb = ttk.Combobox(parent, textvariable=var, values=names, state="readonly", width=28)
+        cb.grid(row=row, column=col + 1, sticky="w", padx=(0, 18), pady=3)
+        cb.bind("<<ComboboxSelected>>", lambda e: self._changed(key, var))
+        return var
+
+    def _build(self):
+        f = self.parent
+        f.columnconfigure(0, weight=1)
+        f.rowconfigure(0, weight=1)
+
+        top = ttk.Frame(f)
+        top.grid(row=0, column=0, sticky="nsew", padx=10, pady=(8, 4))
+        top.columnconfigure(0, weight=1)
+        top.rowconfigure(0, weight=1)
+        cols = ("name", "now", "after", "status")
+        self.tree = ttk.Treeview(top, columns=cols, show="headings", height=5, selectmode="extended")
+        for c, t, w, st in (("name", "Video", 330, True), ("now", "Now", 110, False),
+                            ("after", "Will become", 120, False), ("status", "Status", 230, False)):
+            self.tree.heading(c, text=t)
+            self.tree.column(c, width=w, stretch=st, anchor="w")
+        sb = ttk.Scrollbar(top, command=self.tree.yview)
+        self.tree.configure(yscrollcommand=sb.set)
+        self.tree.grid(row=0, column=0, sticky="nsew")
+        sb.grid(row=0, column=1, sticky="ns")
+        self.tree.bind("<<TreeviewSelect>>", lambda e: self._clear_preview())
+        side = ttk.Frame(top)
+        side.grid(row=0, column=2, sticky="n", padx=(8, 0))
+        for text, cmd in (("Add videos…", self._add_files), ("Remove", self._remove),
+                          ("Clear", self._clear), ("Show in Finder", self._reveal)):
+            ttk.Button(side, text=text, command=cmd, width=14).pack(fill="x", pady=2)
+
+        opts = ttk.LabelFrame(f, text="Settings")
+        opts.grid(row=1, column=0, sticky="ew", padx=10, pady=4)
+        inner = ttk.Frame(opts)
+        inner.pack(fill="x", padx=8, pady=4)
+        self.size_var = self._combo(inner, "Make it:", SIZES, "upscale_size", "1080p Full HD", 0, 0)
+        self.method_var = self._combo(inner, "Method:", METHODS, "upscale_method", "Standard (fast)", 0, 2)
+        self.clean_var = self._combo(inner, "Clean up grain:", CLEANUPS, "upscale_cleanup", "Light", 1, 0)
+        self.sharp_var = self._combo(inner, "Sharpen:", SHARPENS, "upscale_sharpen", "Medium", 1, 2)
+        ai_note = ("AI upscaler: ready (uses your Mac's graphics chip)." if self.ai else
+                   "AI upscaler: not included in this build - AI choices use Standard.")
+        self.method_hint = tk.StringVar()
+        ttk.Label(inner, textvariable=self.method_hint, foreground="#666", wraplength=760,
+                  justify="left").grid(row=2, column=0, columnspan=4, sticky="w", pady=(2, 0))
+        self._ai_note = ai_note
+        self._update_hint()
+
+        prev = ttk.LabelFrame(f, text="Preview - a close-up of one frame")
+        prev.grid(row=2, column=0, sticky="ew", padx=10, pady=4)
+        pv = ttk.Frame(prev)
+        pv.pack(fill="x", padx=8, pady=4)
+        ttk.Button(pv, text="Preview selected video", command=self._preview).grid(
+            row=0, column=0, columnspan=2, sticky="w", pady=(0, 4))
+        self.prev_note = tk.StringVar(value="Pick a video above and click Preview to compare before and after.")
+        ttk.Label(pv, textvariable=self.prev_note, foreground="#666").grid(row=0, column=1, sticky="w", padx=(190, 0))
+        self.before_lbl = tk.Label(pv, bg="#1d1d1d", width=PREVIEW_W, height=PREVIEW_H)
+        self.after_lbl = tk.Label(pv, bg="#1d1d1d", width=PREVIEW_W, height=PREVIEW_H)
+        self.before_lbl.grid(row=1, column=0, padx=(0, 8))
+        self.after_lbl.grid(row=1, column=1)
+        ttk.Label(pv, text="Before (just enlarged)").grid(row=2, column=0)
+        ttk.Label(pv, text="After (upscaled)").grid(row=2, column=1)
+
+        bot = ttk.Frame(f)
+        bot.grid(row=3, column=0, sticky="ew", padx=10, pady=(4, 10))
+        bot.columnconfigure(0, weight=1)
+        self.progress = ttk.Progressbar(bot, maximum=100)
+        self.progress.grid(row=0, column=0, sticky="ew", padx=(0, 8))
+        self.start_btn = ttk.Button(bot, text="Upscale", command=self._start)
+        self.start_btn.grid(row=0, column=1)
+        self.cancel_btn = ttk.Button(bot, text="Cancel", command=self._cancel, state="disabled")
+        self.cancel_btn.grid(row=0, column=2, padx=(6, 0))
+        self.status_var = tk.StringVar(value="Add an older video, pick a size, and click Upscale.")
+        ttk.Label(bot, textvariable=self.status_var, foreground="#444").grid(
+            row=1, column=0, columnspan=3, sticky="w", pady=(4, 0))
+
+    def _value(self, var, choices):
+        return dict(choices).get(var.get(), choices[0][1])
+
+    def _job(self) -> dict:
+        return {"size": self._value(self.size_var, SIZES), "method": self._value(self.method_var, METHODS),
+                "cleanup": self._value(self.clean_var, CLEANUPS),
+                "sharpen": self._value(self.sharp_var, SHARPENS)}
+
+    def _update_hint(self):
+        m = self._value(self.method_var, METHODS)
+        text = {
+            "standard": "Standard: removes grain and blockiness, fixes interlacing lines, enlarges "
+                        "smoothly and sharpens edges. Usually close to real time.",
+            "ai_real": "AI (real footage): redraws every frame with Real-ESRGAN for the most detail. "
+                       "Slow - plan on hours for a long video. Faces can look a little smooth; "
+                       "use Preview to check.",
+            "ai_anime": "AI (cartoons & animation): made for drawn video - clean lines and flat colors. "
+                        "Faster than the real-footage AI.",
+        }[m]
+        self.method_hint.set(text + ("" if m == "standard" else "  " + self._ai_note))
+
+    def _changed(self, key, var):
+        self.save_setting(key, var.get())
+        self._update_hint()
+        self._refresh_rows()
+        self._clear_preview()
+
+    def _status(self, t):
+        self.status_var.set(t)
+
+    def _row_values(self, rec):
+        info = rec["info"]
+        w, h = target_size(info, self._job()["size"])
+        now = f"{info['width']}×{info['height']}" if info["width"] else "?"
+        after = f"{w}×{h}" if w else "?"
+        if w and h <= info["height"]:
+            after += " (not bigger)"
+        return now, after
+
+    def _refresh_rows(self):
+        for iid, rec in self.files.items():
+            if self.tree.exists(iid):
+                now, after = self._row_values(rec)
+                self.tree.set(iid, "now", now)
+                self.tree.set(iid, "after", after)
+
+    # ----- files -----
+    def _add_files(self):
+        paths = filedialog.askopenfilenames(
+            title="Choose videos to upscale",
+            filetypes=[("Videos", " ".join("*" + e for e in VIDEO_EXTS)), ("All files", "*")])
+        self.add_paths(paths)
+
+    def add_paths(self, paths):
+        have = {r["path"] for r in self.files.values()}
+        for p in paths:
+            if not p or p in have or not os.path.isfile(p):
+                continue
+            info = probe(self.ffprobe, p) if self.ffprobe else {"width": 0, "height": 0}
+            rec = {"path": p, "info": info}
+            now, after = self._row_values(rec) if info.get("width") else ("?", "?")
+            status = "Ready" if info.get("has_video") else "No video found"
+            iid = self.tree.insert("", "end", values=(os.path.basename(p), now, after, status))
+            self.files[iid] = rec
+            have.add(p)
+        kids = self.tree.get_children()
+        if kids and not self.tree.selection():
+            self.tree.selection_set((kids[-1],))
+
+    def _remove(self):
+        if self.worker and self.worker.is_alive():
+            return
+        for iid in self.tree.selection():
+            self.files.pop(iid, None)
+            self.tree.delete(iid)
+
+    def _clear(self):
+        if self.worker and self.worker.is_alive():
+            return
+        self.files.clear()
+        for iid in self.tree.get_children():
+            self.tree.delete(iid)
+        self._clear_preview()
+
+    def _reveal(self):
+        sel = self.tree.selection()
+        rec = self.files.get(sel[0]) if sel else None
+        path = (rec or {}).get("output") or (rec or {}).get("path")
+        if path and os.path.exists(path):
+            subprocess.Popen(["open", "-R", path])
+
+    # ----- preview -----
+    def _clear_preview(self):
+        self._imgs = []
+        self.before_lbl.config(image="", width=PREVIEW_W, height=PREVIEW_H)
+        self.after_lbl.config(image="", width=PREVIEW_W, height=PREVIEW_H)
+
+    def _preview(self):
+        sel = self.tree.selection()
+        rec = self.files.get(sel[0]) if sel else (next(iter(self.files.values()), None))
+        if not rec or not rec["info"].get("has_video"):
+            self.prev_note.set("Add a video first, then select it.")
+            return
+        job = self._job()
+        w, h = target_size(rec["info"], job["size"])
+        slow = job["method"].startswith("ai") and self.ai
+        self.prev_note.set("Making the preview… (the AI takes up to a minute)" if slow else "Making the preview…")
+
+        def work():
+            try:
+                b, a, note = preview_pair(self.ffmpeg, rec["path"], rec["info"], w, h, job["method"],
+                                          job["cleanup"], job["sharpen"], self.ai)
+                self.msgs.put(("preview", b, a, note or f"Close-up at {w}×{h} - same spot, actual pixels."))
+            except Exception as e:  # noqa: BLE001
+                self.msgs.put(("preview", None, None, f"Couldn't make a preview: {e}"))
+        threading.Thread(target=work, daemon=True).start()
+
+    def _show_preview(self, b, a, note):
+        self.prev_note.set(note)
+        if not b:
+            return
+        from PIL import Image, ImageTk
+        imgs = []
+        for data, lbl in ((b, self.before_lbl), (a, self.after_lbl)):
+            im = Image.open(io.BytesIO(data)).convert("RGB")
+            ph = ImageTk.PhotoImage(im)
+            imgs.append(ph)
+            lbl.config(image=ph, width=im.width, height=im.height)
+        self._imgs = imgs
+
+    # ----- running -----
+    def _start(self):
+        if self.worker and self.worker.is_alive():
+            return
+        items = [(iid, self.files[iid]) for iid in self.tree.get_children()
+                 if iid in self.files and self.files[iid]["info"].get("has_video")]
+        if not items:
+            messagebox.showinfo("Upscale", "Click 'Add videos…' to choose what to upscale.")
+            return
+        job = self._job()
+        self.cancel = False
+        self.start_btn.config(state="disabled")
+        self.cancel_btn.config(state="normal")
+        self.progress["value"] = 0
+        self.worker = threading.Thread(target=self._run, args=(items, job), daemon=True)
+        self.worker.start()
+
+    def _cancel(self):
+        self.cancel = True
+        self._status("Cancelling…")
+
+    def _run(self, items, job):
+        done = failed = 0
+        for n, (iid, rec) in enumerate(items, 1):
+            if self.cancel:
+                break
+            src, info = rec["path"], rec["info"]
+            w, h = target_size(info, job["size"])
+            if not w or h <= info["height"]:
+                self.msgs.put(("row", iid, "Skipped - already that size or bigger"))
+                continue
+            dst = output_path(src, h)
+            label = f"{n} of {len(items)}"
+            method = job["method"]
+            ok, err, used_ai = False, "", False
+            if method.startswith("ai") and self.ai:
+                self.msgs.put(("row", iid, "AI upscaling…"))
+
+                def prog(p, left, label=label):
+                    self.msgs.put(("progress", p, f"AI upscaling {label}… {p:4.1f}%  (about {_fmt_eta(left)} left)"))
+                try:
+                    ok, err = ai_upscale(self.ffmpeg, src, dst, info, w, h, method, job["cleanup"],
+                                         job["sharpen"], self.encoders, self.ai, prog, lambda: self.cancel)
+                    used_ai = True
+                except AIUnavailable as e:
+                    self.msgs.put(("status", f"The AI upscaler couldn't run on this Mac ({e}) - "
+                                             "using Standard instead."))
+                    method = "standard"
+            elif method.startswith("ai"):
+                method = "standard"
+            if not used_ai and not self.cancel:
+                self.msgs.put(("row", iid, "Upscaling…"))
+                cmd = standard_command(self.ffmpeg, src, dst, info, w, h, job["cleanup"],
+                                       job["sharpen"], self.encoders)
+                start = time.time()
+
+                def prog2(p, label=label, start=start):
+                    el = time.time() - start
+                    left = el / p * (100 - p) if p > 0.5 else 0
+                    eta = f"  (about {_fmt_eta(left)} left)" if left else ""
+                    self.msgs.put(("progress", p, f"Upscaling {label}… {p:4.1f}%{eta}"))
+                ok, err = run_ffmpeg(cmd, info["duration"], prog2, lambda: self.cancel)
+            if self.cancel:
+                if os.path.exists(dst):
+                    os.remove(dst)
+                self.msgs.put(("row", iid, "Cancelled"))
+                break
+            if ok and os.path.exists(dst):
+                done += 1
+                rec["output"] = dst
+                self.msgs.put(("row", iid, "✓ " + os.path.basename(dst)))
+                self.msgs.put(("finished", dst))
+            else:
+                failed += 1
+                if os.path.exists(dst):
+                    os.remove(dst)
+                self.msgs.put(("row", iid, "Failed"))
+                last = err.splitlines()[-1] if err else "ffmpeg failed"
+                self.msgs.put(("status", f"{os.path.basename(src)}: {last}"))
+        summary = "Cancelled." if self.cancel else \
+            f"Done - {done} upscaled" + (f", {failed} failed" if failed else "") + \
+            (". Saved next to the originals." if done else ".")
+        self.msgs.put(("done", summary, failed == 0))
+
+    on_finished = None     # the app sets this to refresh the Clips tab
+
+    def _poll(self):
+        try:
+            while True:
+                m = self.msgs.get_nowait()
+                if m[0] == "row":
+                    if self.tree.exists(m[1]):
+                        self.tree.set(m[1], "status", m[2])
+                elif m[0] == "progress":
+                    self.progress["value"] = m[1]
+                    self._status(m[2])
+                elif m[0] == "status":
+                    self._status(m[1])
+                elif m[0] == "preview":
+                    self._show_preview(m[1], m[2], m[3])
+                elif m[0] == "finished":
+                    if self.on_finished:
+                        try:
+                            self.on_finished(m[1])
+                        except Exception:  # noqa: BLE001
+                            pass
+                elif m[0] == "done":
+                    if m[2]:
+                        self.progress["value"] = 100
+                        self._status(m[1])
+                    else:
+                        self._status(m[1] + "  " + self.status_var.get())
+                    self.start_btn.config(state="normal")
+                    self.cancel_btn.config(state="disabled")
+        except queue.Empty:
+            pass
+        self.parent.after(150, self._poll)
+
+
+# ---------------------------------------------------------------------------
+# Self-test (used by the build)
+# ---------------------------------------------------------------------------
+def selftest(ffmpeg: str) -> int:
+    ffprobe = find_ffprobe(ffmpeg)
+    enc = available_encoders(ffmpeg)
+    tmp = tempfile.mkdtemp(prefix="upscale-test-")
+    fails = 0
+    try:
+        src = os.path.join(tmp, "old clip.avi")
+        subprocess.run([ffmpeg, "-v", "error", "-y", "-f", "lavfi", "-i", "testsrc2=size=320x240:rate=25:duration=2",
+                        "-f", "lavfi", "-i", "sine=frequency=440:duration=2", "-c:v", "mpeg4", "-q:v", "8",
+                        "-c:a", "mp3" if "libmp3lame" in enc else "pcm_s16le", src], check=True)
+        info = probe(ffprobe, src)
+        for size, cleanup, sharpen in (("x2", "light", "medium"), (720, "strong", "strong"), (1080, "off", "off")):
+            w, h = target_size(info, size)
+            dst = output_path(src, h)
+            ok, err = run_ffmpeg(standard_command(ffmpeg, src, dst, info, w, h, cleanup, sharpen, enc),
+                                 info["duration"])
+            out = probe(ffprobe, dst) if ok else {}
+            good = ok and out.get("height") == h and out.get("width") == w and out.get("acodec")
+            print(f"upscale standard {size} cleanup={cleanup} sharpen={sharpen}: "
+                  f"{'OK ' + str(w) + 'x' + str(h) if good else 'FAILED ' + err[-200:]}")
+            fails += 0 if good else 1
+        w, h = target_size(info, 720)
+        b, a, note = preview_pair(ffmpeg, src, info, w, h, "standard", "light", "medium", None)
+        print(f"upscale preview: {'OK' if b and a else 'FAILED'} ({len(b)} / {len(a)} bytes)")
+        fails += 0 if (b and a) else 1
+        ai = find_ai()
+        print(f"AI upscaler bundled: {'yes ' + ai[0] if ai else 'no'}")
+        if ai:
+            for method in ("ai_anime", "ai_real"):
+                dst = os.path.join(tmp, f"ai-{method}.mp4")
+                try:
+                    t0 = time.time()
+                    ok, err = ai_upscale(ffmpeg, src, dst, info, w, h, method, "light", "light", enc, ai,
+                                         ai_timeout=300)
+                    err = err + f" ({time.time() - t0:.0f} s for 50 frames)" if ok else err
+                    out = probe(ffprobe, dst) if ok else {}
+                    print(f"AI {method}: {'OK ' + str(out.get('width')) + 'x' + str(out.get('height')) + err if ok else 'FAILED ' + err}")
+                except AIUnavailable as e:
+                    print(f"AI {method}: can't run on this machine ({e}) - the app falls back to Standard")
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+    return fails
+
+
+if __name__ == "__main__":
+    if len(sys.argv) >= 3 and sys.argv[1] == "--selftest":
+        sys.exit(selftest(sys.argv[2]))
+    print(__doc__)

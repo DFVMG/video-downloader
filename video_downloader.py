@@ -549,9 +549,28 @@ class DownloaderApp:
                     self.converter.add_paths(paths)
                     self.notebook.select(conv)
 
-            self.clips = ClipsTab(clips, self.ffmpeg_path, load_setting, save_setting, send_to_convert)
+            def send_to_upscale(paths):
+                if getattr(self, "upscaler", None):
+                    self.upscaler.add_paths(paths)
+                    self.notebook.select(up)
+
+            self.clips = ClipsTab(clips, self.ffmpeg_path, load_setting, save_setting, send_to_convert,
+                                  send_to_upscale)
         except Exception as e:  # noqa: BLE001 - never let the viewer break the other tabs
             ttk.Label(clips, text=f"The Clips tab couldn't start:\n{e}",
+                      justify="left").pack(padx=20, pady=20, anchor="w")
+        up = ttk.Frame(self.notebook)
+        self.notebook.add(up, text="  Upscale  ")
+        try:
+            from upscale_tab import UpscaleTab
+            self.upscaler = UpscaleTab(up, self.ffmpeg_path, load_setting, save_setting)
+
+            def upscaled(path):
+                if getattr(self, "clips", None):
+                    self.clips.refresh(os.path.dirname(path))
+            self.upscaler.on_finished = upscaled
+        except Exception as e:  # noqa: BLE001 - never let the upscaler break the other tabs
+            ttk.Label(up, text=f"The Upscale tab couldn't start:\n{e}",
                       justify="left").pack(padx=20, pady=20, anchor="w")
         try:
             self.notebook.select(int(load_setting("last_tab", 0) or 0))
@@ -1782,7 +1801,9 @@ class DownloaderApp:
                     busy = bool(self._active_ids()) or \
                         any(i["state"] == "waiting" for i in self.qitems.values()) or \
                         (getattr(getattr(self, "converter", None), "worker", None) is not None
-                         and self.converter.worker.is_alive())
+                         and self.converter.worker.is_alive()) or \
+                        (getattr(getattr(self, "upscaler", None), "worker", None) is not None
+                         and self.upscaler.worker.is_alive())
                     if busy:
                         self._log(f"A new version (build {rel['build']}) is ready - click "
                                   "'Check for app update' when your download finishes.")
@@ -1870,6 +1891,8 @@ def main():
             okpdf = fh.read(5) == b"%PDF-" and pages >= 2
         print(f"log PDF export: {'OK' if okpdf else 'FAILED'} ({pages} pages)")
         rc |= 0 if okpdf else 1
+        import upscale_tab
+        rc |= 1 if upscale_tab.selftest(ff) else 0
         sys.exit(rc if support else 1)
     root = tk.Tk()
     if sys.platform.startswith("linux"):

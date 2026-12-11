@@ -168,7 +168,8 @@ COLUMN_INFO = (("length", "Length", 62), ("res", "Size", 78), ("size", "File siz
 class ClipsTab:
     COLUMNS = tuple(c for c, _, _ in COLUMN_INFO)
 
-    def __init__(self, parent, ffmpeg: str | None, load_setting, save_setting, send_to_convert=None):
+    def __init__(self, parent, ffmpeg: str | None, load_setting, save_setting, send_to_convert=None,
+                 send_to_upscale=None):
         self.parent = parent
         self.ffmpeg = ffmpeg
         here = os.path.dirname(ffmpeg) if ffmpeg else ""
@@ -179,6 +180,7 @@ class ClipsTab:
         self.ffplay = ffplay if ffplay and os.path.exists(ffplay) else shutil.which("ffplay")
         self.load_setting, self.save_setting = load_setting, save_setting
         self.send_to_convert = send_to_convert
+        self.send_to_upscale = send_to_upscale
         self.clips: dict[str, dict] = {}          # iid -> clip
         self.images: dict[str, object] = {}       # keep PhotoImages alive
         self.msgs: "queue.Queue[tuple]" = queue.Queue()
@@ -337,6 +339,7 @@ class ClipsTab:
         ttk.Button(bb, text="Convert…", command=self._convert).grid(row=0, column=2, sticky="ew", pady=2)
         ttk.Button(bb, text="Rename…", command=self._rename).grid(row=1, column=0, sticky="ew", padx=(0, 6), pady=2)
         ttk.Button(bb, text="Move to Trash", command=self._trash).grid(row=1, column=1, sticky="ew", padx=(0, 6), pady=2)
+        ttk.Button(bb, text="Upscale…", command=self._upscale).grid(row=1, column=2, sticky="ew", pady=2)
         for i in range(3):
             bb.columnconfigure(i, weight=1)
         ttk.Label(info, text="↑ ↓ choose a clip • Return or Space plays/pauses (or click the picture) • "
@@ -752,6 +755,11 @@ class ClipsTab:
         sel = self._selected()
         if sel and self.send_to_convert:
             self.send_to_convert([c["path"] for c in sel])
+
+    def _upscale(self):
+        sel = self._selected()
+        if sel and self.send_to_upscale:
+            self.send_to_upscale([c["path"] for c in sel])
 
     def _rename(self):
         sel = self._selected()
