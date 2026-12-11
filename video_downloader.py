@@ -418,6 +418,7 @@ class DownloaderApp:
         self._build_ui()
         self.root.after(100, self._poll_queue)
         self.root.after(5000, self._q_watch)
+        self.root.after(8000, lambda: self._sweep_leftovers(auto=True))
 
         if yt_dlp is None:
             self._log('yt-dlp is not installed. Run:  pip install -U "yt-dlp[default]"')
@@ -682,6 +683,8 @@ class DownloaderApp:
         ttk.Button(qb, text="Clear finished", command=self._q_clear_finished).pack(side="left", padx=8)
         ttk.Button(qb, text="Retry failed", command=self._q_retry).pack(side="left")
         ttk.Button(qb, text="↻ Refresh", command=self._q_refresh).pack(side="left", padx=(8, 0))
+        ttk.Button(qb, text="Clean up leftovers",
+                   command=lambda: self._sweep_leftovers(auto=False)).pack(side="left", padx=(8, 0))
         ttk.Label(qb, text="Download at once:").pack(side="left", padx=(18, 4))
         self.parallel_var = tk.IntVar(value=int(load_setting("video_parallel", 3) or 3))
         ttk.Spinbox(qb, from_=1, to=8, width=3, textvariable=self.parallel_var,
@@ -973,6 +976,84 @@ class DownloaderApp:
                 self.qtree.delete(iid)
         self._q_update_count()
 
+    # ---------- Leftover pieces of unfinished downloads ----------
+    def _busy_files(self) -> set[str]:
+        busy = set()
+        for it in self.qitems.values():
+            if it["state"] in ("active", "waiting"):
+                busy |= set(it.get("files", ()))
+        return busy
+
+    def _clean_item(self, iid: str, it: dict):
+        """A download failed or was cancelled: remove the pieces it left behind
+        (unless a restarted copy of it is still using them)."""
+        files = set(it.get("files", ()))
+        if not files:
+            return
+        busy = self._busy_files()
+        import cleanup
+
+        def work():
+            pieces = set()
+            for f in files:
+                pieces.update(cleanup.pieces_for(f))
+            pieces = {p for p in pieces
+                      if not any(p.startswith(b.split(".part")[0]) for b in busy)}
+            if not pieces:
+                return
+            trash = [p for p in pieces if p.endswith(".part") and "-Frag" not in p]
+            n, freed = cleanup.remove(sorted(pieces - set(trash)), trash)
+            if n:
+                self.msg_queue.put(("log", f"[{iid[1:]}] Cleaned up {n} leftover piece{'s' if n != 1 else ''} "
+                                           f"({cleanup.human(freed)})."))
+        threading.Thread(target=work, daemon=True).start()
+
+    def _sweep_leftovers(self, auto: bool):
+        """Find leftovers of unfinished downloads in the download folder and remove them.
+        auto: quietly, only ones untouched for 15 minutes. Button: asks first."""
+        import cleanup
+        folder = self.folder_var.get()
+        busy = self._busy_files()
+        if auto:
+            if getattr(self, "_sweeping", False):
+                return
+            self._sweeping = True
+
+            def work():
+                try:
+                    groups = cleanup.find_leftovers(folder, 900, busy)
+                    if not groups:
+                        return
+                    n, freed = cleanup.remove(sum((g["delete"] for g in groups), []),
+                                              sum((g["trash"] for g in groups), []))
+                    if n:
+                        names = ", ".join(g["name"] for g in groups[:3]) + ("…" if len(groups) > 3 else "")
+                        self.msg_queue.put(("log", f"Cleaned up leftovers of {len(groups)} unfinished "
+                                                   f"download{'s' if len(groups) != 1 else ''} ({n} files, "
+                                                   f"{cleanup.human(freed)}): {names}. Any .part file went "
+                                                   "to the Trash."))
+                finally:
+                    self._sweeping = False
+            threading.Thread(target=work, daemon=True).start()
+            return
+        groups = cleanup.find_leftovers(folder, 60, busy)
+        if not groups:
+            self.status_var.set("No leftovers to clean up - your download folder is tidy.")
+            return
+        total = sum(g["bytes"] for g in groups)
+        count = sum(len(g["delete"]) + len(g["trash"]) for g in groups)
+        names = "\n".join("•  " + g["name"] for g in groups[:8]) + ("\n…" if len(groups) > 8 else "")
+        if not messagebox.askyesno(
+                APP_TITLE,
+                f"Found leftovers of {len(groups)} unfinished download{'s' if len(groups) != 1 else ''} "
+                f"({count} files, {cleanup.human(total)}):\n\n{names}\n\nRemove them? Stream chunks are "
+                "deleted; any .part file goes to the Trash. Finished videos aren't touched."):
+            return
+        n, freed = cleanup.remove(sum((g["delete"] for g in groups), []),
+                                  sum((g["trash"] for g in groups), []))
+        self.status_var.set(f"Cleaned up {n} leftover files ({cleanup.human(freed)}).")
+        self._log(f"Cleaned up {n} leftover files ({cleanup.human(freed)}).")
+
     STALL_SECONDS = 45
 
     def _q_watch(self):
@@ -1011,7 +1092,8 @@ class DownloaderApp:
             self._qseq += 1
             new = f"q{self._qseq}"
             self.qitems[new] = {"url": it["url"], "opts": dict(it["opts"]), "state": "waiting",
-                                "label": it.get("label", it["url"]), "mode": it["mode"]}
+                                "label": it.get("label", it["url"]), "mode": it["mode"],
+                                "files": set(it.get("files", ()))}   # keep pieces: it resumes
             pos = rows.index(old) if old in rows else "end"
             self.qtree.insert("", pos, iid=new, values=(it.get("label", it["url"]), f"Waiting  ({it['mode']})"))
             if self.qtree.exists(old):
@@ -1684,6 +1766,10 @@ class DownloaderApp:
         if self.cancel_requested:
             raise yt_dlp.utils.DownloadCancelled("Cancelled by user")
         status = d.get("status")
+        it = self._my_item()
+        if it is not None:
+            it.setdefault("files", set()).update(
+                f for f in (d.get("tmpfilename"), d.get("filename")) if f)
         if status == "downloading":
             total = d.get("total_bytes") or d.get("total_bytes_estimate") or 0
             done = d.get("downloaded_bytes") or 0
@@ -1827,10 +1913,13 @@ class DownloaderApp:
                     it["state"], label = "done", "✓ Done"
                     if getattr(self, "clips", None):
                         self.clips.refresh(os.path.dirname(it["opts"].get("outtmpl", "")) or None)
+                    self._sweep_leftovers(auto=True)
                 elif text == "Cancelled.":
                     it["state"], label = "cancelled", "Cancelled"
+                    self._clean_item(iid, it)
                 else:
                     it["state"], label = "failed", "✗ Failed - see log"
+                    self._clean_item(iid, it)
                 if self.qtree.exists(iid):
                     self.qtree.set(iid, "status", label)
                     last = it.get("bar", (0, "idle"))[0]

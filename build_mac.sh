@@ -89,6 +89,7 @@ rm -rf build dist
   --hidden-import inline_player \
   --hidden-import audio_meter \
   --hidden-import upscale_tab \
+  --hidden-import cleanup \
   --add-data "codec_support.json:." \
   --add-data "build_info.json:." \
   --collect-data certifi \
