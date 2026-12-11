@@ -257,6 +257,14 @@ class ClipsTab:
         self.tree.bind("<Left>", lambda e: (self.player.skip(-10), "break")[1])
         self.tree.bind("<Right>", lambda e: (self.player.skip(10), "break")[1])
         self.tree.bind("f", lambda e: self._fullscreen())
+        self.tree.bind("<Up>", lambda e: self._move_selection(-1))
+        self.tree.bind("<Down>", lambda e: self._move_selection(1))
+        # arrows also work when something else in the tab has focus (not while typing)
+        top = self.parent.winfo_toplevel()
+        for key, delta in (("<Up>", -1), ("<Down>", 1)):
+            top.bind(key, lambda e, d=delta: self._arrow_from_anywhere(e, d), add="+")
+        for key, sec in (("<Left>", -10), ("<Right>", 10)):
+            top.bind(key, lambda e, t=sec: self._skip_from_anywhere(e, t), add="+")
         self._apply_columns()
 
         # --- right: the viewer ---
@@ -314,9 +322,9 @@ class ClipsTab:
         ttk.Button(bb, text="Move to Trash", command=self._trash).grid(row=1, column=1, sticky="ew", padx=(0, 6), pady=2)
         for i in range(3):
             bb.columnconfigure(i, weight=1)
-        ttk.Label(info, text="Click the picture or press Space to play/pause • drag the timeline to "
-                             "scrub • ← → skip 10 s • double-click or F for full screen "
-                             "(Space pauses, Q or Esc closes it)",
+        ttk.Label(info, text="↑ ↓ choose a clip • Return or Space plays/pauses (or click the picture) • "
+                             "drag the timeline to scrub • ← → skip 10 s • double-click or F for full "
+                             "screen (Space pauses, Q or Esc closes it)",
                   wraplength=LARGE[0], foreground="#888", justify="left").pack(anchor="w")
 
         self.status_var = tk.StringVar(value="")
@@ -386,6 +394,51 @@ class ClipsTab:
                 self.save_setting("clips_sash", int(pos))
         except Exception:  # noqa: BLE001
             pass
+
+    # ---------- keyboard ----------
+    def _tab_active(self) -> bool:
+        try:
+            return bool(self.parent.winfo_ismapped())
+        except Exception:  # noqa: BLE001
+            return False
+
+    def _typing(self, event) -> bool:
+        try:
+            cls = event.widget.winfo_class()
+        except Exception:  # noqa: BLE001
+            return False
+        return cls in ("Entry", "TEntry", "Text", "Spinbox", "TSpinbox", "TCombobox")
+
+    def _move_selection(self, delta: int):
+        """Move the highlight up/down the list and load that clip into the viewer."""
+        rows = self.tree.get_children()
+        if not rows:
+            return "break"
+        sel = self.tree.selection()
+        if sel and sel[0] in rows:
+            i = max(0, min(len(rows) - 1, rows.index(sel[0]) + delta))
+        else:
+            i = 0 if delta > 0 else len(rows) - 1
+        iid = rows[i]
+        self.tree.selection_set((iid,))
+        self.tree.focus(iid)
+        self.tree.see(iid)
+        self._show_selected()
+        return "break"
+
+    def _arrow_from_anywhere(self, event, delta):
+        if event.widget is self.tree or not self._tab_active() or self._typing(event):
+            return None
+        self.tree.focus_set()
+        return self._move_selection(delta)
+
+    def _skip_from_anywhere(self, event, seconds):
+        if event.widget is self.tree or not self._tab_active() or self._typing(event):
+            return None
+        if self.player.path:
+            self.player.skip(seconds)
+            return "break"
+        return None
 
     def _apply_columns(self):
         shown = [c for c in self.COLUMNS if self.col_vars[c].get()]
@@ -501,6 +554,8 @@ class ClipsTab:
                     self.clips = {f"c{i}": c for i, c in enumerate(clips)}
                     self.by_path = {c["path"]: iid for iid, c in self.clips.items()}
                     self._populate()
+                    if self._tab_active():
+                        self.tree.focus_set()
                     if not clips:
                         self._status(f"No videos in {folder}. Downloads appear here when they finish.")
                 elif m[0] == "detail":
