@@ -428,6 +428,45 @@ class DownloaderApp:
         if it is not None:
             it["title_sent"] = value
 
+    BAR_COLORS = {"downloading": (10, 132, 255), "converting": (255, 149, 0),
+                  "done": (48, 176, 80), "failed": (230, 60, 60), "idle": (160, 160, 165)}
+
+    def _bar_image(self, pct: float, kind: str):
+        """A small rounded progress bar picture (cached per colour and percent)."""
+        p = int(max(0, min(100, pct)))
+        key = (kind, p)
+        if key in self._bar_cache:
+            return self._bar_cache[key]
+        try:
+            from PIL import Image, ImageDraw, ImageTk
+        except Exception:  # noqa: BLE001 - no Pillow: text-only progress
+            self._bar_cache[key] = ""
+            return ""
+        W, H, S = 132, 12, 3                       # draw 3x, scale down = smooth edges
+        img = Image.new("RGBA", (W * S, H * S), (0, 0, 0, 0))
+        d = ImageDraw.Draw(img)
+        d.rounded_rectangle([0, 0, W * S - 1, H * S - 1], radius=H * S // 2, fill=(225, 225, 230, 255))
+        fill_w = int(W * S * p / 100)
+        if fill_w > 0:
+            d.rounded_rectangle([0, 0, max(fill_w, H * S) - 1, H * S - 1], radius=H * S // 2,
+                                fill=self.BAR_COLORS.get(kind, self.BAR_COLORS["idle"]) + (255,))
+        img = img.resize((W, H), Image.LANCZOS)
+        canvas = Image.new("RGBA", (W + 6, 20), (0, 0, 0, 0))
+        canvas.paste(img, (4, 4), img)
+        photo = ImageTk.PhotoImage(canvas)
+        self._bar_cache[key] = photo
+        return photo
+
+    def _set_bar(self, iid: str, pct: float, kind: str, label: str | None = None):
+        """Update one queue row's progress bar and the percent next to it."""
+        if not self.qtree.exists(iid):
+            return
+        it = self.qitems.get(iid)
+        if it is not None:
+            it["bar"] = (pct, kind)
+        text = label if label is not None else f"  {pct:4.0f}%"
+        self.qtree.item(iid, image=self._bar_image(pct, kind), text=text)
+
     def _active_ids(self) -> list[str]:
         return [i for i, it in self.qitems.items() if it["state"] == "active"]
 
@@ -566,12 +605,16 @@ class DownloaderApp:
         qf = ttk.Frame(frm)
         qf.grid(row=8, column=0, columnspan=4, sticky="nsew", **pad)
         frm.rowconfigure(8, weight=2)
-        self.qtree = ttk.Treeview(qf, columns=("item", "status"), show="headings", height=6,
-                                  selectmode="extended")
+        ttk.Style().configure("Queue.Treeview", rowheight=26)
+        self.qtree = ttk.Treeview(qf, columns=("item", "status"), show="tree headings", height=6,
+                                  selectmode="extended", style="Queue.Treeview")
+        self.qtree.heading("#0", text="Progress")
+        self.qtree.column("#0", width=200, stretch=False, anchor="w")
         self.qtree.heading("item", text="Queue - paste links one after another")
         self.qtree.heading("status", text="Status")
-        self.qtree.column("item", width=520, stretch=True, anchor="w")
-        self.qtree.column("status", width=200, stretch=False, anchor="w")
+        self.qtree.column("item", width=430, stretch=True, anchor="w")
+        self.qtree.column("status", width=240, stretch=False, anchor="w")
+        self._bar_cache: dict = {}
         qsb = ttk.Scrollbar(qf, command=self.qtree.yview)
         self.qtree.configure(yscrollcommand=qsb.set)
         self.qtree.pack(side="left", fill="both", expand=True)
@@ -776,6 +819,7 @@ class DownloaderApp:
         self.qitems[iid] = {"url": url, "opts": self._build_options(), "state": "waiting",
                             "label": url, "mode": mode}
         self.qtree.insert("", "end", iid=iid, values=(url, f"Waiting  ({mode})"))
+        self._set_bar(iid, 0, "idle", "  waiting")
         self.qtree.see(iid)
         self.url_var.set("")            # ready for the next link
         self.url_entry.focus()
@@ -796,6 +840,7 @@ class DownloaderApp:
             it = self.qitems[nxt]
             it.update(state="active", cancel=False, title_sent=False, pct=0.0)
             self.qtree.set(nxt, "status", "Starting…")
+            self._set_bar(nxt, 0, "downloading")
             self._log(f"[{nxt[1:]}] → {it['url']}")
             t = threading.Thread(target=self._worker, args=(nxt, it["url"], it["opts"]), daemon=True)
             it["thread"] = t
@@ -864,6 +909,7 @@ class DownloaderApp:
             if it and it["state"] in ("failed", "cancelled"):
                 it["state"] = "waiting"
                 self.qtree.set(iid, "status", f"Waiting  ({it['mode']})")
+                self._set_bar(iid, 0, "idle", "  waiting")
         self._q_update_count()
         self._kick()
 
@@ -1408,6 +1454,8 @@ class DownloaderApp:
             self.qitems[i]["cancel"] = True
             if self.qtree.exists(i):
                 self.qtree.set(i, "status", "Cancelling…")
+                pct, _ = self.qitems[i].get("bar", (0, "idle"))
+                self._set_bar(i, pct, "idle")
         self.status_var.set(f"Cancelling {len(targets)} download{'s' if len(targets) != 1 else ''}…")
 
     def _handle_item_msg(self, iid: str, msg: tuple):
@@ -1420,7 +1468,14 @@ class DownloaderApp:
             if it is not None:
                 it["pct"] = pct
             if self.qtree.exists(iid) and not (it and it.get("cancel")):
-                self.qtree.set(iid, "status", text.split("  •")[0].replace("…", "").strip())
+                status = text.split("  •")[0].replace("…", "").strip()
+                kind = "converting" if status.startswith(("Converting", "Packaging", "Processing")) \
+                    else "downloading"
+                # show the speed/time-left part in the status column, the % next to the bar
+                rest = text.split("  •", 1)[1].strip() if "  •" in text else ""
+                verb = re.sub(r"\s*\d+(\.\d+)?%\s*$", "", status).strip()
+                self.qtree.set(iid, "status", f"{verb}  {rest}".strip() if rest else verb)
+                self._set_bar(iid, pct, kind)
             self._update_overall(text)
         elif kind == "title":
             if it is not None:
@@ -1447,6 +1502,13 @@ class DownloaderApp:
                     it["state"], label = "failed", "✗ Failed - see log"
                 if self.qtree.exists(iid):
                     self.qtree.set(iid, "status", label)
+                    last = it.get("bar", (0, "idle"))[0]
+                    if it["state"] == "done":
+                        self._set_bar(iid, 100, "done", "  100%")
+                    elif it["state"] == "failed":
+                        self._set_bar(iid, last, "failed")
+                    else:
+                        self._set_bar(iid, last, "idle")
             elif it:
                 self.qitems.pop(iid, None)
             self._q_update_count()
