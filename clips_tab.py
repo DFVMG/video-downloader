@@ -260,9 +260,18 @@ class ClipsTab:
         self._apply_columns()
 
         # --- right: the viewer ---
-        screen = tk.Frame(right, width=LARGE[0], height=LARGE[1], background="#1c1c1e")
-        screen.pack(anchor="n", padx=(8, 0))
+        stage = ttk.Frame(right)
+        stage.pack(anchor="nw", padx=(8, 0))
+        screen = tk.Frame(stage, width=LARGE[0], height=LARGE[1], background="#1c1c1e")
+        screen.pack(side="left")
         screen.pack_propagate(False)
+        # stereo audio meter beside the picture
+        meter_canvas = tk.Canvas(stage, width=46, height=LARGE[1], background="#1c1c1e",
+                                 highlightthickness=0, borderwidth=0)
+        meter_canvas.pack(side="left", padx=(4, 0))
+        from audio_meter import AudioMeter
+        self.meter = AudioMeter(meter_canvas, LARGE[1])
+        self.levels = None
         self.preview = tk.Label(screen, background="#1c1c1e", borderwidth=0)
         self.preview.pack(fill="both", expand=True)
         self.preview.bind("<Button-1>", lambda e: self._toggle())
@@ -326,6 +335,18 @@ class ClipsTab:
                                    on_time=self._on_time, on_state=self._on_state)
         import atexit
         atexit.register(self.player.close)
+        self.parent.after(33, self._meter_tick)
+
+    def _meter_tick(self):
+        """~30 times a second: show the sound level at the current playback position."""
+        lv = None
+        if self.levels is not None and self.player.state == "playing":
+            lv = self.levels.at(self.player.pos)
+        try:
+            self.meter.feed(lv)
+        except Exception:  # noqa: BLE001
+            pass
+        self.parent.after(33, self._meter_tick)
 
     LIST_MIN, VIEWER_MIN = 240, 420
 
@@ -406,9 +427,13 @@ class ClipsTab:
             return bool(self.player.path)
         c = self.clips[sel[0]]
         if c["path"] != self.loaded_path:
-            self.player.load(c["path"], c.get("duration", 0), bool(c.get("vcodec")),
-                             bool(c.get("acodec")) or c["audio_only"])
+            has_audio = bool(c.get("acodec")) or c["audio_only"]
+            self.player.load(c["path"], c.get("duration", 0), bool(c.get("vcodec")), has_audio)
             self.loaded_path = c["path"]
+            if self.levels is not None:
+                self.levels.cancel()
+            from audio_meter import LevelIndex
+            self.levels = LevelIndex(self.ffmpeg, c["path"]) if has_audio else None
         return True
 
     def _toggle(self):
