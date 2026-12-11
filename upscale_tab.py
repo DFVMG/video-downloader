@@ -165,12 +165,48 @@ def audio_args(acodec: str | None) -> list[str]:
     return ["-c:a", "aac", "-b:a", "256k"]
 
 
+def run_with_frames(cmd, total_frames, duration, on_progress=None, is_cancelled=None) -> tuple[bool, str]:
+    """Run ffmpeg (with -progress pipe:1) and report (pct, seconds_left, frame, total, fps)."""
+    proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+    errs: list[str] = []
+    t = threading.Thread(target=lambda: errs.append(proc.stderr.read()), daemon=True)
+    t.start()
+    start = time.time()
+    frame, secs = 0, 0.0
+    for line in proc.stdout:  # type: ignore[union-attr]
+        if is_cancelled and is_cancelled():
+            proc.kill()
+            break
+        key, _, val = line.strip().partition("=")
+        try:
+            if key == "frame":
+                frame = int(val)
+            elif key == "out_time_us":
+                secs = int(val) / 1e6
+            elif key == "progress" and on_progress:
+                if total_frames:
+                    pct = frame / total_frames * 100
+                elif duration:
+                    pct = secs / duration * 100
+                else:
+                    pct = 0
+                el = time.time() - start
+                rate = frame / el if el > 0 else 0
+                left = (total_frames - frame) / rate if rate and total_frames else 0
+                on_progress(min(99.9, pct), left, frame, total_frames, rate)
+        except ValueError:
+            pass
+    proc.wait()
+    t.join(timeout=5)
+    return proc.returncode == 0, "".join(errs).strip()[-600:]
+
+
 def standard_command(ffmpeg, src, dst, info, w, h, cleanup, sharpen, encoders) -> list[str]:
     vf = ",".join(pre_filters(cleanup) + scale_filter(w, h) + sharpen_filters(sharpen)
                   + ["format=yuv420p"])
     return [ffmpeg, "-hide_banner", "-y", "-i", src, "-map", "0:v:0", "-map", "0:a:0?",
             "-vf", vf, *video_encode_args(encoders, h), *audio_args(info["acodec"]),
-            "-movflags", "+faststart", "-progress", "pipe:1", "-nostats", dst]
+            "-movflags", "+faststart", "-progress", "pipe:1", "-stats_period", "0.5", "-nostats", dst]
 
 
 # ---------------------------------------------------------------------------
@@ -209,19 +245,79 @@ def ai_model(method: str, factor: float) -> tuple[str, int]:
     return "realesrgan-x4plus", 4
 
 
-def run_ai_dir(ai, indir, outdir, model, scale, timeout=None) -> tuple[bool, str]:
-    exe, models = ai
+_NATIVE = None
+
+
+def native_prefix() -> list[str]:
+    """When the app itself runs through Rosetta (Intel build on an Apple-chip Mac), start the
+    AI tool as native Apple-chip code - its program contains both - for full GPU speed."""
+    global _NATIVE
+    if _NATIVE is None:
+        _NATIVE = []
+        if sys.platform == "darwin":
+            try:
+                r = subprocess.run(["sysctl", "-n", "sysctl.proc_translated"],
+                                   capture_output=True, text=True, timeout=5)
+                if r.stdout.strip() == "1" and os.path.exists("/usr/bin/arch"):
+                    _NATIVE = ["/usr/bin/arch", "-arm64"]
+            except Exception:  # noqa: BLE001
+                pass
+    return list(_NATIVE)
+
+
+def _count_png(d: str) -> int:
     try:
-        p = subprocess.run([exe, "-i", indir, "-o", outdir, "-n", model, "-s", str(scale),
-                            "-m", models, "-f", "png"],
-                           capture_output=True, text=True, timeout=timeout)
+        return sum(1 for f in os.listdir(d) if f.endswith(".png"))
+    except OSError:
+        return 0
+
+
+def run_ai_dir(ai, indir, outdir, model, scale, timeout=None, on_frame=None,
+               is_cancelled=None) -> tuple[bool, str]:
+    """Run the AI upscaler over a folder of frames. on_frame(n) reports frames finished."""
+    exe, models = ai
+    cmd = [exe, "-i", indir, "-o", outdir, "-n", model, "-s", str(scale), "-m", models, "-f", "png"]
+    errs: list[str] = []
+
+    def launch(prefix):
+        p = subprocess.Popen(prefix + cmd, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True)
+        t = threading.Thread(target=lambda: errs.append(p.stderr.read()), daemon=True)
+        t.start()
+        start, last = time.time(), -1
+        while p.poll() is None:
+            if is_cancelled and is_cancelled():
+                p.kill()
+                p.wait()
+                return None
+            if timeout and time.time() - start > timeout:
+                p.kill()
+                p.wait()
+                errs.append(f"timed out after {timeout} s")
+                return -9
+            n = _count_png(outdir)
+            if on_frame and n != last:
+                on_frame(n)
+                last = n
+            time.sleep(0.4)
+        t.join(timeout=5)
+        return p.returncode
+
+    try:
+        prefix = native_prefix()
+        rc = launch(prefix)
+        if rc not in (0, None) and prefix and _count_png(outdir) == 0:
+            errs.clear()
+            rc = launch([])                       # native start refused - run it as-is
     except Exception as e:  # noqa: BLE001
         return False, str(e)
-    made = [f for f in os.listdir(outdir) if f.endswith(".png")] if os.path.isdir(outdir) else []
-    wanted = [f for f in os.listdir(indir) if f.endswith(".png")]
-    if p.returncode != 0 or len(made) < len(wanted):
-        err = (p.stderr or p.stdout or "").strip().splitlines()
-        return False, (err[-1] if err else f"AI upscaler stopped (code {p.returncode})")
+    if rc is None:
+        return False, "Cancelled."
+    made, wanted = _count_png(outdir), _count_png(indir)
+    if on_frame:
+        on_frame(made)
+    if rc != 0 or made < wanted:
+        err = "".join(errs).strip().splitlines()
+        return False, (err[-1] if err else f"AI upscaler stopped (code {rc})")
     return True, ""
 
 
@@ -244,6 +340,15 @@ def ai_upscale(ffmpeg, src, dst, info, w, h, method, cleanup, sharpen, encoders,
                     + ["format=yuv420p"])
     venc = video_encode_args(encoders, h)
     segments, done, start = [], 0, time.time()
+
+    def report(frames_done):
+        if on_progress:
+            el = time.time() - start
+            rate = frames_done / el if el > 0 and frames_done else 0
+            left = (total - frames_done) / rate if rate else 0
+            on_progress(min(99.0, frames_done / total * 100), left, frames_done, total, rate)
+
+    report(0)
     try:
         while done < total:
             if is_cancelled and is_cancelled():
@@ -260,7 +365,10 @@ def ai_upscale(ffmpeg, src, dst, info, w, h, method, cleanup, sharpen, encoders,
                 if r.returncode != 0 and not segments:
                     return False, (r.stderr.strip().splitlines() or ["couldn't read the video"])[-1]
                 break
-            ok, err = run_ai_dir(ai, indir, outdir, model, scale, ai_timeout)
+            ok, err = run_ai_dir(ai, indir, outdir, model, scale, ai_timeout,
+                                 on_frame=lambda k, base=done: report(base + k), is_cancelled=is_cancelled)
+            if err == "Cancelled.":
+                return False, err
             if not ok:
                 if not segments:
                     raise AIUnavailable(err)
@@ -273,10 +381,7 @@ def ai_upscale(ffmpeg, src, dst, info, w, h, method, cleanup, sharpen, encoders,
                 return False, (r.stderr.strip().splitlines() or ["encoding failed"])[-1]
             segments.append(seg)
             done += n
-            if on_progress:
-                rate = done / max(0.001, time.time() - start)
-                left = (total - done) / rate if rate > 0 else 0
-                on_progress(min(99.0, done / total * 100), left)
+            report(done)
             if n < AI_CHUNK:
                 break
         lst = os.path.join(tmp, "list.txt")
@@ -341,6 +446,17 @@ def preview_pair(ffmpeg, src, info, w, h, method, cleanup, sharpen, ai) -> tuple
     vf = ",".join(pre_filters(cleanup) + scale_filter(w, h) + sharpen_filters(sharpen) + [crop])
     after = _grab_png([ffmpeg, "-v", "error", "-ss", at, "-i", src, "-map", "0:v:0", "-vf", vf, *out])
     return before, after, note
+
+
+def _progress_text(verb, label, pct, left, frame, total, rate) -> str:
+    t = f"{verb} {label}… {pct:4.1f}%"
+    if total:
+        t += f"  •  frame {frame:,} of {total:,}"
+    if rate:
+        t += f"  •  {rate:.1f} frames/sec" if rate < 10 else f"  •  {rate:.0f} frames/sec"
+    if left:
+        t += f"  •  about {_fmt_eta(left)} left"
+    return t
 
 
 def _fmt_eta(sec: float) -> str:
@@ -647,9 +763,10 @@ class UpscaleTab:
             ok, err, used_ai = False, "", False
             if method.startswith("ai") and self.ai:
                 self.msgs.put(("row", iid, "AI upscaling…"))
+                self.msgs.put(("progress", 0, f"AI upscaling {label}… getting the first frames ready"))
 
-                def prog(p, left, label=label):
-                    self.msgs.put(("progress", p, f"AI upscaling {label}… {p:4.1f}%  (about {_fmt_eta(left)} left)"))
+                def prog(p, left, frame, total, rate, label=label):
+                    self.msgs.put(("progress", p, _progress_text("AI upscaling", label, p, left, frame, total, rate)))
                 try:
                     ok, err = ai_upscale(self.ffmpeg, src, dst, info, w, h, method, job["cleanup"],
                                          job["sharpen"], self.encoders, self.ai, prog, lambda: self.cancel)
@@ -664,14 +781,12 @@ class UpscaleTab:
                 self.msgs.put(("row", iid, "Upscaling…"))
                 cmd = standard_command(self.ffmpeg, src, dst, info, w, h, job["cleanup"],
                                        job["sharpen"], self.encoders)
-                start = time.time()
+                total = info["frames"] or int(info["duration"] * info["fps_f"])
+                self.msgs.put(("progress", 0, f"Upscaling {label}… starting"))
 
-                def prog2(p, label=label, start=start):
-                    el = time.time() - start
-                    left = el / p * (100 - p) if p > 0.5 else 0
-                    eta = f"  (about {_fmt_eta(left)} left)" if left else ""
-                    self.msgs.put(("progress", p, f"Upscaling {label}… {p:4.1f}%{eta}"))
-                ok, err = run_ffmpeg(cmd, info["duration"], prog2, lambda: self.cancel)
+                def prog2(p, left, frame, tot, rate, label=label):
+                    self.msgs.put(("progress", p, _progress_text("Upscaling", label, p, left, frame, tot, rate)))
+                ok, err = run_with_frames(cmd, total, info["duration"], prog2, lambda: self.cancel)
             if self.cancel:
                 if os.path.exists(dst):
                     os.remove(dst)
@@ -747,8 +862,8 @@ def selftest(ffmpeg: str) -> int:
                                        (720, "strong", "strong"), (1080, "off", "off")):
             w, h = target_size(info, size)
             dst = output_path(src, h, same=(size == "same"))
-            ok, err = run_ffmpeg(standard_command(ffmpeg, src, dst, info, w, h, cleanup, sharpen, enc),
-                                 info["duration"])
+            ok, err = run_with_frames(standard_command(ffmpeg, src, dst, info, w, h, cleanup, sharpen, enc),
+                                      info["frames"], info["duration"])
             out = probe(ffprobe, dst) if ok else {}
             good = ok and out.get("height") == h and out.get("width") == w and out.get("acodec")
             print(f"upscale standard {size} cleanup={cleanup} sharpen={sharpen}: "
