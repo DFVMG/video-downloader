@@ -241,15 +241,32 @@ class ClipsTab:
         lf.pack(fill="both", expand=True)
         self.tree = ttk.Treeview(lf, columns=self.COLUMNS, show="tree headings",
                                  style="Clips.Treeview", selectmode="extended")
+        # Column widths are remembered. No column stretches, so a divider stays exactly
+        # where you drop it; if the columns get wider than the list, scroll sideways.
+        widths = self.load_setting("clips_col_widths", {}) or {}
+        def _w(key, default, low):
+            try:
+                return max(low, min(1200, int(widths.get(key, default))))
+            except (TypeError, ValueError):
+                return default
         self.tree.heading("#0", text="Clip", command=lambda: self._sort("name"))
-        self.tree.column("#0", width=250, minwidth=160, stretch=True, anchor="w")
+        self.tree.column("#0", width=_w("#0", 250, 120), minwidth=120, stretch=False, anchor="w")
         for c, t, w in COLUMN_INFO:
             self.tree.heading(c, text=t, command=lambda c=c: self._sort(c))
-            self.tree.column(c, width=w, stretch=False, anchor="e" if c != "date" else "w")
+            self.tree.column(c, width=_w(c, w, 40), minwidth=40, stretch=False,
+                             anchor="e" if c != "date" else "w")
+        self._saved_widths = self._column_widths()
         sb = ttk.Scrollbar(lf, command=self.tree.yview)
-        self.tree.configure(yscrollcommand=sb.set)
-        self.tree.pack(side="left", fill="both", expand=True)
-        sb.pack(side="right", fill="y")
+        xsb = ttk.Scrollbar(lf, orient="horizontal", command=self.tree.xview)
+        self.tree.configure(yscrollcommand=sb.set, xscrollcommand=xsb.set)
+        lf.columnconfigure(0, weight=1)
+        lf.rowconfigure(0, weight=1)
+        self.tree.grid(row=0, column=0, sticky="nsew")
+        sb.grid(row=0, column=1, sticky="ns")
+        xsb.grid(row=1, column=0, sticky="ew")
+        self.tree.bind("<ButtonRelease-1>", lambda e: self._remember_widths(), add="+")
+        self.tree.bind("<Shift-MouseWheel>",
+                       lambda e: (self.tree.xview_scroll(-1 if e.delta > 0 else 1, "units"), "break")[1])
         self.tree.bind("<<TreeviewSelect>>", lambda e: self._show_selected())
         self.tree.bind("<Double-1>", lambda e: self._play())
         self.tree.bind("<Return>", lambda e: self._play())
@@ -439,6 +456,22 @@ class ClipsTab:
             self.player.skip(seconds)
             return "break"
         return None
+
+    def _column_widths(self) -> dict:
+        out = {}
+        for c in ("#0",) + self.COLUMNS:
+            try:
+                out[c] = int(self.tree.column(c, "width"))
+            except Exception:  # noqa: BLE001
+                pass
+        return out
+
+    def _remember_widths(self):
+        """Save the column widths after a divider is dragged (only when they changed)."""
+        w = self._column_widths()
+        if w and w != self._saved_widths:
+            self._saved_widths = w
+            self.save_setting("clips_col_widths", w)
 
     def _apply_columns(self):
         shown = [c for c in self.COLUMNS if self.col_vars[c].get()]
