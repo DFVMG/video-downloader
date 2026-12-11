@@ -266,21 +266,24 @@ class ClipsTab:
         self.preview.bind("<Button-1>", lambda e: self._toggle())
         self.preview.bind("<Double-Button-1>", lambda e: self._fullscreen())
 
-        ctl = ttk.Frame(right)
-        ctl.pack(fill="x", padx=(8, 0), pady=(6, 0))
-        self.play_btn = ttk.Button(ctl, text="▶ Play", width=8, command=self._toggle)
-        self.play_btn.pack(side="left")
-        ttk.Button(ctl, text="−10s", width=5, command=lambda: self.player.skip(-10)).pack(side="left", padx=(4, 0))
-        ttk.Button(ctl, text="+10s", width=5, command=lambda: self.player.skip(10)).pack(side="left", padx=(2, 6))
+        # timeline: full width of the viewer, then the buttons and time underneath
         self.time_var = tk.StringVar(value="0:00 / 0:00")
         self.seek_var = tk.DoubleVar(value=0.0)
-        self.seek = ttk.Scale(ctl, from_=0, to=1, variable=self.seek_var, orient="horizontal",
-                              command=self._on_drag)
-        self.seek.pack(side="left", fill="x", expand=True)
-        self.seek.bind("<ButtonPress-1>", lambda e: setattr(self, "_dragging", True))
+        tl = ttk.Frame(right, width=LARGE[0])
+        tl.pack(fill="x", padx=(8, 0), pady=(6, 0))
+        self.seek = ttk.Scale(tl, from_=0, to=1, variable=self.seek_var, orient="horizontal",
+                              command=self._on_drag, length=LARGE[0])
+        self.seek.pack(fill="x", expand=True)
+        self.seek.bind("<ButtonPress-1>", self._on_seek_press)
         self.seek.bind("<ButtonRelease-1>", self._on_seek_release)
-        ttk.Label(ctl, textvariable=self.time_var, width=12, anchor="e").pack(side="left", padx=(6, 0))
-        ttk.Button(ctl, text="⤢ Full screen", command=self._fullscreen).pack(side="left", padx=(6, 0))
+
+        ctl = ttk.Frame(right)
+        ctl.pack(fill="x", padx=(8, 0), pady=(2, 0))
+        self.play_btn = ttk.Button(ctl, text="▶ Play", width=9, command=self._toggle)
+        self.play_btn.pack(side="left")
+        ttk.Label(ctl, textvariable=self.time_var, width=20, anchor="w",
+                  font=("TkFixedFont", 12)).pack(side="left", padx=(10, 0))
+        ttk.Button(ctl, text="⤢ Full screen", command=self._fullscreen).pack(side="right")
 
         info = ttk.Frame(right)
         info.pack(fill="x", padx=(8, 0))
@@ -300,8 +303,9 @@ class ClipsTab:
         ttk.Button(bb, text="Move to Trash", command=self._trash).grid(row=1, column=1, sticky="ew", padx=(0, 6), pady=2)
         for i in range(3):
             bb.columnconfigure(i, weight=1)
-        ttk.Label(info, text="Click the picture or press Space to play/pause • ← → skip 10 s • "
-                             "double-click or F for full screen (Space pauses, Q or Esc closes it)",
+        ttk.Label(info, text="Click the picture or press Space to play/pause • drag the timeline to "
+                             "scrub • ← → skip 10 s • double-click or F for full screen "
+                             "(Space pauses, Q or Esc closes it)",
                   wraplength=LARGE[0], foreground="#888", justify="left").pack(anchor="w")
 
         self.status_var = tk.StringVar(value="")
@@ -346,14 +350,23 @@ class ClipsTab:
     def _on_state(self, state):
         self.play_btn.config(text="❚❚ Pause" if state == "playing" else "▶ Play")
 
+    def _on_seek_press(self, event):
+        if not self._load_selected_into_player():
+            return
+        self._dragging = True
+        self.player.scrub_start()
+
     def _on_drag(self, value):
         if self._dragging:
             v = float(value)
             self.time_var.set(f"{human_len(v) or '0:00'} / {human_len(self.player.duration) or '0:00'}")
+            self.player.scrub_to(v)          # picture follows the slider
 
     def _on_seek_release(self, event):
+        was = self._dragging
         self._dragging = False
-        self.player.seek(float(self.seek_var.get()))
+        if was:
+            self.player.scrub_end(float(self.seek_var.get()))
 
     def _load_selected_into_player(self) -> bool:
         """Make sure the selected clip is the one in the player. False if nothing is selected."""

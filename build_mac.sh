@@ -11,7 +11,7 @@ cd "$(dirname "$0")"
 
 APP_NAME="#1 Video App"
 PYVER="3.12"
-LOCAL_BUILD=24          # newer than the last GitHub release, older than the next one
+LOCAL_BUILD=25          # newer than the last GitHub release, older than the next one
 if [ "$(uname -m)" = arm64 ]; then ARCH=arm64; else ARCH=amd64; fi
 
 say()  { printf "\n\033[1;33m==> %s\033[0m\n" "$1"; }
