@@ -35,7 +35,7 @@ from convert_tab import available_encoders, run_ffmpeg
 VIDEO_EXTS = (".mp4", ".mkv", ".mov", ".m4v", ".avi", ".wmv", ".flv", ".webm", ".mpg", ".mpeg",
               ".ts", ".m2ts", ".mts", ".3gp", ".vob", ".ogv", ".divx", ".dv", ".asf", ".rm", ".rmvb")
 
-SIZES = (("2× (double the size)", "x2"), ("720p HD", 720), ("1080p Full HD", 1080),
+SIZES = (("Same size (just clean up & sharpen)", "same"), ("2× (double the size)", "x2"), ("720p HD", 720), ("1080p Full HD", 1080),
          ("1440p", 1440), ("4K (2160p)", 2160))
 METHODS = (("Standard (fast)", "standard"),
            ("AI – real footage (slow, best)", "ai_real"),
@@ -106,20 +106,20 @@ def target_size(info: dict, size) -> tuple[int, int]:
         if abs(dar - std) / std < 0.012:
             dar = std
             break
-    out_h = h * 2 if size == "x2" else int(size)
+    out_h = h if size == "same" else (h * 2 if size == "x2" else int(size))
     out_h = min(4320, out_h - out_h % 2)
     out_w = int(round(out_h * dar / 2)) * 2
     return out_w, out_h
 
 
-def output_path(src: str, out_h: int, folder: str | None = None) -> str:
+def output_path(src: str, out_h: int, folder: str | None = None, same: bool = False) -> str:
     base = os.path.splitext(os.path.basename(src))[0]
     folder = folder or os.path.dirname(src)
-    label = "4K" if out_h >= 2160 else f"{out_h}p"
-    cand = os.path.join(folder, f"{base} - {label} upscaled.mp4")
+    label = "enhanced" if same else ("4K" if out_h >= 2160 else f"{out_h}p") + " upscaled"
+    cand = os.path.join(folder, f"{base} - {label}.mp4")
     n = 2
     while os.path.exists(cand):
-        cand = os.path.join(folder, f"{base} - {label} upscaled {n}.mp4")
+        cand = os.path.join(folder, f"{base} - {label} {n}.mp4")
         n += 1
     return cand
 
@@ -489,7 +489,9 @@ class UpscaleTab:
         w, h = target_size(info, self._job()["size"])
         now = f"{info['width']}×{info['height']}" if info["width"] else "?"
         after = f"{w}×{h}" if w else "?"
-        if w and h <= info["height"]:
+        if w and self._job()["size"] == "same":
+            after += " (same)"
+        elif w and h <= info["height"]:
             after += " (not bigger)"
         return now, after
 
@@ -502,26 +504,41 @@ class UpscaleTab:
 
     # ----- files -----
     def _add_files(self):
-        paths = filedialog.askopenfilenames(
-            title="Choose videos to upscale",
-            filetypes=[("Videos", " ".join("*" + e for e in VIDEO_EXTS)), ("All files", "*")])
+        # No file-type filter: on macOS a long type list can grey out every file.
+        # Anything that isn't a video is skipped after choosing.
+        paths = filedialog.askopenfilenames(title="Choose videos to upscale")
         self.add_paths(paths)
 
     def add_paths(self, paths):
-        have = {r["path"] for r in self.files.values()}
-        for p in paths:
-            if not p or p in have or not os.path.isfile(p):
+        """Add videos (from the chooser or the Clips tab) and highlight them."""
+        by_path = {r["path"]: iid for iid, r in self.files.items()}
+        chosen, skipped = [], []
+        for p in paths or ():
+            if not p or not os.path.isfile(p):
+                continue
+            if p in by_path:                       # already listed - just highlight it
+                chosen.append(by_path[p])
                 continue
             info = probe(self.ffprobe, p) if self.ffprobe else {"width": 0, "height": 0}
+            if not info.get("has_video"):
+                skipped.append(os.path.basename(p))
+                continue
             rec = {"path": p, "info": info}
-            now, after = self._row_values(rec) if info.get("width") else ("?", "?")
-            status = "Ready" if info.get("has_video") else "No video found"
-            iid = self.tree.insert("", "end", values=(os.path.basename(p), now, after, status))
+            now, after = self._row_values(rec)
+            iid = self.tree.insert("", "end", values=(os.path.basename(p), now, after, "Ready"))
             self.files[iid] = rec
-            have.add(p)
-        kids = self.tree.get_children()
-        if kids and not self.tree.selection():
-            self.tree.selection_set((kids[-1],))
+            by_path[p] = iid
+            chosen.append(iid)
+        if chosen:
+            self.tree.selection_set(tuple(chosen))
+            self.tree.focus(chosen[-1])
+            self.tree.see(chosen[-1])
+            self._clear_preview()
+            self.prev_note.set("Click 'Preview selected video' to compare before and after.")
+        if skipped:
+            self._status("Skipped (no video in it): " + ", ".join(skipped[:4]) + ("…" if len(skipped) > 4 else ""))
+        elif chosen:
+            self._status(f"Added {len(chosen)} video{'s' if len(chosen) != 1 else ''}. Pick a size and click Upscale.")
 
     def _remove(self):
         if self.worker and self.worker.is_alive():
@@ -552,8 +569,8 @@ class UpscaleTab:
         self.after_lbl.config(image="", width=PREVIEW_W, height=PREVIEW_H)
 
     def _preview(self):
-        sel = self.tree.selection()
-        rec = self.files.get(sel[0]) if sel else (next(iter(self.files.values()), None))
+        sel = [i for i in self.tree.selection() if i in self.files]
+        rec = self.files[sel[-1]] if sel else (next(iter(self.files.values()), None))
         if not rec or not rec["info"].get("has_video"):
             self.prev_note.set("Add a video first, then select it.")
             return
@@ -612,10 +629,11 @@ class UpscaleTab:
                 break
             src, info = rec["path"], rec["info"]
             w, h = target_size(info, job["size"])
-            if not w or h <= info["height"]:
+            same = job["size"] == "same"
+            if not w or (not same and h <= info["height"]):
                 self.msgs.put(("row", iid, "Skipped - already that size or bigger"))
                 continue
-            dst = output_path(src, h)
+            dst = output_path(src, h, same=same)
             label = f"{n} of {len(items)}"
             method = job["method"]
             ok, err, used_ai = False, "", False
@@ -717,9 +735,10 @@ def selftest(ffmpeg: str) -> int:
                         "-f", "lavfi", "-i", "sine=frequency=440:duration=2", "-c:v", "mpeg4", "-q:v", "8",
                         "-c:a", "mp3" if "libmp3lame" in enc else "pcm_s16le", src], check=True)
         info = probe(ffprobe, src)
-        for size, cleanup, sharpen in (("x2", "light", "medium"), (720, "strong", "strong"), (1080, "off", "off")):
+        for size, cleanup, sharpen in (("same", "light", "medium"), ("x2", "light", "medium"),
+                                       (720, "strong", "strong"), (1080, "off", "off")):
             w, h = target_size(info, size)
-            dst = output_path(src, h)
+            dst = output_path(src, h, same=(size == "same"))
             ok, err = run_ffmpeg(standard_command(ffmpeg, src, dst, info, w, h, cleanup, sharpen, enc),
                                  info["duration"])
             out = probe(ffprobe, dst) if ok else {}
