@@ -417,6 +417,7 @@ class DownloaderApp:
 
         self._build_ui()
         self.root.after(100, self._poll_queue)
+        self.root.after(5000, self._q_watch)
 
         if yt_dlp is None:
             self._log('yt-dlp is not installed. Run:  pip install -U "yt-dlp[default]"')
@@ -680,6 +681,7 @@ class DownloaderApp:
         ttk.Button(qb, text="Remove", command=self._q_remove).pack(side="left")
         ttk.Button(qb, text="Clear finished", command=self._q_clear_finished).pack(side="left", padx=8)
         ttk.Button(qb, text="Retry failed", command=self._q_retry).pack(side="left")
+        ttk.Button(qb, text="↻ Refresh", command=self._q_refresh).pack(side="left", padx=(8, 0))
         ttk.Label(qb, text="Download at once:").pack(side="left", padx=(18, 4))
         self.parallel_var = tk.IntVar(value=int(load_setting("video_parallel", 3) or 3))
         ttk.Spinbox(qb, from_=1, to=8, width=3, textvariable=self.parallel_var,
@@ -894,7 +896,8 @@ class DownloaderApp:
             if not nxt:
                 break
             it = self.qitems[nxt]
-            it.update(state="active", cancel=False, title_sent=False, pct=0.0)
+            it.update(state="active", cancel=False, title_sent=False, pct=0.0,
+                      seen=time.time(), stalled=False)
             self.qtree.set(nxt, "status", "Starting…")
             self._set_bar(nxt, 0, "downloading")
             self._log(f"[{nxt[1:]}] → {it['url']}")
@@ -969,6 +972,56 @@ class DownloaderApp:
                 self.qitems.pop(iid, None)
                 self.qtree.delete(iid)
         self._q_update_count()
+
+    STALL_SECONDS = 45
+
+    def _q_watch(self):
+        """Mark downloads that haven't moved for a while as stalled."""
+        now = time.time()
+        for iid, it in self.qitems.items():
+            if it["state"] != "active" or it.get("stalled"):
+                continue
+            bar_pct, bar_kind = it.get("bar", (0, "downloading"))
+            if bar_kind == "converting" or bar_pct >= 99.5:
+                continue                        # joining/converting can be quiet for a while
+            if now - it.get("seen", now) > self.STALL_SECONDS and self.qtree.exists(iid):
+                it["stalled"] = True
+                self.qtree.set(iid, "status", "Stalled - click ↻ Refresh")
+                self._set_bar(iid, it.get("pct", 0), "failed", f"  {it.get('pct', 0):4.0f}%")
+        self.root.after(5000, self._q_watch)
+
+    def _q_refresh(self):
+        """Restart stuck downloads: the selected ones, or every stalled/failed one."""
+        rows = list(self.qtree.get_children())
+        sel = [i for i in self.qtree.selection() if i in self.qitems]
+        targets = [i for i in sel if self.qitems[i]["state"] != "waiting"] if sel else \
+            [i for i in rows if self.qitems.get(i, {}).get("stalled")
+             or self.qitems.get(i, {}).get("state") in ("failed", "cancelled")]
+        if not targets:
+            self.status_var.set("Nothing looks stuck. To restart one anyway, click it in the list, "
+                                "then click ↻ Refresh.")
+            return
+        for old in targets:
+            it = self.qitems[old]
+            if it["state"] == "active":
+                it["cancel"] = True             # the old attempt stops at its next step
+                it["state"] = "removed"
+            else:
+                self.qitems.pop(old, None)
+            self._qseq += 1
+            new = f"q{self._qseq}"
+            self.qitems[new] = {"url": it["url"], "opts": dict(it["opts"]), "state": "waiting",
+                                "label": it.get("label", it["url"]), "mode": it["mode"]}
+            pos = rows.index(old) if old in rows else "end"
+            self.qtree.insert("", pos, iid=new, values=(it.get("label", it["url"]), f"Waiting  ({it['mode']})"))
+            if self.qtree.exists(old):
+                self.qtree.delete(old)
+            self._set_bar(new, 0, "idle", "  waiting")
+            self._log(f"[{old[1:]}] ↻ Restarting as [{new[1:]}] - it picks up where it left off "
+                      "when the site allows.")
+        self.status_var.set(f"Restarted {len(targets)} download{'s' if len(targets) != 1 else ''}.")
+        self._q_update_count()
+        self._kick()
 
     def _q_retry(self):
         for iid in self.qtree.get_children():
@@ -1738,6 +1791,9 @@ class DownloaderApp:
         it = self.qitems.get(iid)
         n = iid[1:]
         kind = msg[0]
+        if it is not None and kind in ("progress", "title", "log", "status"):
+            it["seen"] = time.time()              # still moving - not stuck
+            it["stalled"] = False
         if kind == "progress":
             _, pct, text, _name = msg
             if it is not None:
