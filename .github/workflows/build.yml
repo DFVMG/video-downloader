@@ -46,12 +46,12 @@ jobs:
       - name: Make icon
         run: python make_icon.py
 
-      - name: Get ffmpeg + ffprobe (static builds)
+      - name: Get ffmpeg + ffprobe + ffplay (static builds)
         run: |
           set -euo pipefail
           if [ "$(uname -m)" = arm64 ]; then ARCH=arm64; else ARCH=amd64; fi
           echo "Machine: $(uname -m) -> ffmpeg $ARCH"
-          for t in ffmpeg ffprobe; do
+          for t in ffmpeg ffprobe ffplay; do
             curl -fsSL --retry 3 -o "$t.zip" \
               "https://ffmpeg.martin-riedl.de/redirect/latest/macos/$ARCH/release/$t.zip"
             mkdir -p "x_$t" && unzip -o -q "$t.zip" -d "x_$t"
@@ -60,7 +60,7 @@ jobs:
           done
           ./ffmpeg -hide_banner -version | head -1
           # Must not depend on Homebrew libraries, or it won't run on other Macs
-          if otool -L ffmpeg ffprobe | grep -E "/opt/homebrew|/usr/local"; then
+          if otool -L ffmpeg ffprobe ffplay | grep -E "/opt/homebrew|/usr/local"; then
             echo "ffmpeg is not self-contained"; exit 1
           fi
 
@@ -83,6 +83,7 @@ jobs:
             --osx-bundle-identifier com.dfvmg.videodownloader \
             --add-binary "ffmpeg:." \
             --add-binary "ffprobe:." \
+            --add-binary "ffplay:." \
             --collect-submodules yt_dlp \
             --collect-all libtorrent \
             --collect-all curl_cffi \
@@ -92,6 +93,7 @@ jobs:
             --add-data "build_info.json:." \
             --hidden-import app_update \
             --hidden-import pdf_export \
+            --hidden-import clips_tab \
             --collect-data certifi \
             video_downloader.py
           codesign --force --deep --sign - "dist/#1 Video App.app"

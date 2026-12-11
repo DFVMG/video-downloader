@@ -788,7 +788,10 @@ class ConvertTab:
 
     # ----- file list -----
     def _add_files(self):
-        paths = filedialog.askopenfilenames(title="Choose files to convert")
+        self.add_paths(filedialog.askopenfilenames(title="Choose files to convert"))
+
+    def add_paths(self, paths):
+        """Add files to the conversion list (used by the Clips tab's Convert button)."""
         for p in paths:
             if p in self.files.values():
                 continue

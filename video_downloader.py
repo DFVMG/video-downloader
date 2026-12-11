@@ -367,7 +367,7 @@ class DownloaderApp:
     def __init__(self, root: tk.Tk):
         self.root = root
         self.root.title(APP_TITLE)
-        self.root.geometry("860x640")
+        self.root.geometry("980x680")
         self.root.minsize(600, 460)
 
         self._tl = threading.local()                 # which download a thread belongs to
@@ -462,6 +462,20 @@ class DownloaderApp:
             self.converter = ConvertTab(conv, self.ffmpeg_path, load_setting, save_setting)
         except Exception as e:  # noqa: BLE001 - never let the converter break the other tabs
             ttk.Label(conv, text=f"The Convert tab couldn't start:\n{e}",
+                      justify="left").pack(padx=20, pady=20, anchor="w")
+        clips = ttk.Frame(self.notebook)
+        self.notebook.add(clips, text="  Clips  ")
+        try:
+            from clips_tab import ClipsTab
+
+            def send_to_convert(paths):
+                if getattr(self, "converter", None):
+                    self.converter.add_paths(paths)
+                    self.notebook.select(conv)
+
+            self.clips = ClipsTab(clips, self.ffmpeg_path, load_setting, save_setting, send_to_convert)
+        except Exception as e:  # noqa: BLE001 - never let the viewer break the other tabs
+            ttk.Label(clips, text=f"The Clips tab couldn't start:\n{e}",
                       justify="left").pack(padx=20, pady=20, anchor="w")
         try:
             self.notebook.select(int(load_setting("last_tab", 0) or 0))
@@ -1425,6 +1439,8 @@ class DownloaderApp:
             if it and it["state"] != "removed":
                 if text == "Finished!":
                     it["state"], label = "done", "✓ Done"
+                    if getattr(self, "clips", None):
+                        self.clips.refresh(os.path.dirname(it["opts"].get("outtmpl", "")) or None)
                 elif text == "Cancelled.":
                     it["state"], label = "cancelled", "Cancelled"
                 else:
@@ -1530,6 +1546,14 @@ def main():
             ok, err = ct.run_ffmpeg(cmd, info["duration"])
             print(f"converter {cont}/{vc}/{ac}: {'OK' if ok else 'FAILED ' + err[-200:]}")
             rc |= 0 if ok else 1
+        import clips_tab
+        ffplay = os.path.join(os.path.dirname(ff), "ffplay")
+        print(f"clip player (ffplay): {'OK' if os.path.exists(ffplay) else 'MISSING'}")
+        thumb = clips_tab.make_thumbnail(ff, src, os.path.getmtime(src), 1.0)
+        found = clips_tab.scan_folder(t)
+        okclips = bool(thumb) and any(c["name"] == "s.mkv" for c in found)
+        print(f"clips viewer: {'OK' if okclips else 'FAILED'} (thumbnail + folder scan)")
+        rc |= 0 if okclips else 1
         from pdf_export import text_to_pdf
         pdf = os.path.join(t, "log.pdf")
         pages = text_to_pdf("→ test line ✓\n" * 200, pdf, "Self-test log")

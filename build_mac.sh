@@ -11,7 +11,7 @@ cd "$(dirname "$0")"
 
 APP_NAME="#1 Video App"
 PYVER="3.12"
-LOCAL_BUILD=19          # newer than the last GitHub release, older than the next one
+LOCAL_BUILD=22          # newer than the last GitHub release, older than the next one
 if [ "$(uname -m)" = arm64 ]; then ARCH=arm64; else ARCH=amd64; fi
 
 say()  { printf "\n\033[1;33m==> %s\033[0m\n" "$1"; }
@@ -48,8 +48,8 @@ echo "yt-dlp $("$V" -m yt_dlp --version)"
 
 # --- ffmpeg (self-contained build, bundled inside the app) --------------------
 say "Getting ffmpeg ($ARCH)…"
-if [ ! -x ffmpeg ] || [ ! -x ffprobe ]; then
-  for t in ffmpeg ffprobe; do
+if [ ! -x ffmpeg ] || [ ! -x ffprobe ] || [ ! -x ffplay ]; then
+  for t in ffmpeg ffprobe ffplay; do
     curl -fsSL --retry 3 -o "$t.zip" \
       "https://ffmpeg.martin-riedl.de/redirect/latest/macos/$ARCH/release/$t.zip"
     rm -rf "x_$t" && mkdir "x_$t" && unzip -o -q "$t.zip" -d "x_$t"
@@ -77,6 +77,7 @@ rm -rf build dist
   --osx-bundle-identifier com.dfvmg.videodownloader \
   --add-binary "ffmpeg:." \
   --add-binary "ffprobe:." \
+  --add-binary "ffplay:." \
   --collect-submodules yt_dlp \
   --collect-all libtorrent \
   --collect-all curl_cffi \
@@ -84,6 +85,7 @@ rm -rf build dist
   --hidden-import convert_tab \
   --hidden-import app_update \
   --hidden-import pdf_export \
+  --hidden-import clips_tab \
   --add-data "codec_support.json:." \
   --add-data "build_info.json:." \
   --collect-data certifi \

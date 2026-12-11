@@ -1,0 +1,509 @@
+"""
+Clips tab for #1 Video App - browse and watch downloaded videos.
+
+Lists the video/audio files in a folder with thumbnails, length, resolution,
+size and date; shows a large preview of the selected clip; plays clips in the
+built-in player (ffplay, which handles every format the app makes, including
+MKV and WebM), or in QuickTime; and can rename, convert, reveal or trash them.
+"""
+
+import hashlib
+import json
+import os
+import queue
+import shutil
+import subprocess
+import sys
+import threading
+import time
+
+try:
+    import tkinter as tk
+    from tkinter import ttk, filedialog, messagebox, simpledialog
+except Exception:  # noqa: BLE001 - allows headless tests
+    tk = ttk = filedialog = messagebox = simpledialog = None
+
+try:
+    from PIL import Image, ImageDraw, ImageTk
+except Exception:  # noqa: BLE001
+    Image = ImageDraw = ImageTk = None
+
+APP_SUPPORT = os.path.expanduser("~/Library/Application Support/Video Downloader")
+THUMB_DIR = os.path.join(APP_SUPPORT, "thumbnails")
+DEFAULT_FOLDER = os.path.join(os.path.expanduser("~"), "Downloads")
+
+VIDEO_EXT = {".mp4", ".mkv", ".webm", ".mov", ".m4v", ".avi", ".ts", ".mpg", ".mpeg", ".flv",
+             ".wmv", ".ogv", ".3gp", ".gif", ".apng"}
+AUDIO_EXT = {".mp3", ".m4a", ".aac", ".flac", ".wav", ".aiff", ".ogg", ".opus", ".wma",
+             ".ac3", ".wv", ".mka", ".spx"}
+QUICKTIME_OK = {".mp4", ".mov", ".m4v", ".mp3", ".m4a", ".aac", ".wav", ".aiff"}
+SMALL, LARGE = (128, 72), (400, 225)
+MAX_FILES = 3000
+
+
+def human_size(n: float) -> str:
+    for unit in ("B", "KB", "MB", "GB", "TB"):
+        if n < 1024 or unit == "TB":
+            return f"{n:.0f} {unit}" if unit in ("B", "KB") else f"{n:.1f} {unit}"
+        n /= 1024
+    return f"{n:.1f} TB"
+
+
+def human_len(secs: float) -> str:
+    if not secs:
+        return ""
+    secs = int(round(secs))
+    h, rem = divmod(secs, 3600)
+    m, s = divmod(rem, 60)
+    return f"{h}:{m:02d}:{s:02d}" if h else f"{m}:{s:02d}"
+
+
+def scan_folder(folder: str, recursive: bool = False) -> list[dict]:
+    """Media files in `folder` (newest first), skipping partial downloads."""
+    out = []
+    try:
+        if recursive:
+            walker = ((root, files) for root, dirs, files in os.walk(folder)
+                      if not any(p.startswith(".") for p in os.path.relpath(root, folder).split(os.sep)
+                                 if p != "."))
+        else:
+            walker = [(folder, os.listdir(folder))]
+        for root, files in walker:
+            for name in files:
+                ext = os.path.splitext(name)[1].lower()
+                if ext not in VIDEO_EXT and ext not in AUDIO_EXT:
+                    continue
+                # skip hidden files and unfinished downloads
+                if name.startswith(".") or name.endswith((".part", ".ytdl", ".temp")) \
+                        or ".part-Frag" in name or ".temp." in name:
+                    continue
+                path = os.path.join(root, name)
+                try:
+                    st = os.stat(path)
+                except OSError:
+                    continue
+                if st.st_size == 0:
+                    continue
+                out.append({"path": path, "name": name, "size": st.st_size, "mtime": st.st_mtime,
+                            "audio_only": ext in AUDIO_EXT})
+                if len(out) >= MAX_FILES:
+                    break
+            if len(out) >= MAX_FILES:
+                break
+    except OSError:
+        pass
+    out.sort(key=lambda c: c["mtime"], reverse=True)
+    return out
+
+
+def probe(ffprobe: str, path: str) -> dict:
+    info = {"duration": 0.0, "width": 0, "height": 0, "vcodec": "", "acodec": ""}
+    try:
+        r = subprocess.run([ffprobe, "-v", "error", "-show_entries",
+                            "stream=codec_type,codec_name,width,height,disposition:format=duration",
+                            "-of", "json", path], capture_output=True, text=True, timeout=30)
+        data = json.loads(r.stdout or "{}")
+    except Exception:  # noqa: BLE001
+        return info
+    info["duration"] = float((data.get("format") or {}).get("duration") or 0)
+    for s in data.get("streams", []):
+        if s.get("codec_type") == "video" and not info["vcodec"] \
+                and not (s.get("disposition") or {}).get("attached_pic"):
+            info["vcodec"] = s.get("codec_name") or ""
+            info["width"], info["height"] = int(s.get("width") or 0), int(s.get("height") or 0)
+        elif s.get("codec_type") == "audio" and not info["acodec"]:
+            info["acodec"] = s.get("codec_name") or ""
+    return info
+
+
+def thumb_path(path: str, mtime: float) -> str:
+    key = hashlib.sha1(f"{path}|{mtime}".encode()).hexdigest()[:20]
+    return os.path.join(THUMB_DIR, key + ".jpg")
+
+
+def make_thumbnail(ffmpeg: str, path: str, mtime: float, duration: float) -> str | None:
+    """A 400x225 frame from ~10% into the clip (cached). None for audio/unreadable."""
+    out = thumb_path(path, mtime)
+    if os.path.exists(out):
+        return out
+    os.makedirs(THUMB_DIR, exist_ok=True)
+    at = max(0.0, min(duration * 0.1, max(duration - 0.5, 0))) if duration else 1.0
+    W, H = LARGE
+    vf = (f"scale={W}:{H}:force_original_aspect_ratio=decrease,"
+          f"crop='min(iw,{W})':'min(ih,{H})',"          # rounding can overshoot by a pixel
+          f"pad={W}:{H}:(ow-iw)/2:(oh-ih)/2:color=0x1c1c1e")
+    for seek in (at, 0.0):
+        try:
+            subprocess.run([ffmpeg, "-y", "-hide_banner", "-loglevel", "error", "-ss", f"{seek:.2f}",
+                            "-i", path, "-frames:v", "1", "-vf", vf, "-q:v", "4", out],
+                           capture_output=True, timeout=40)
+        except Exception:  # noqa: BLE001
+            pass
+        if os.path.exists(out) and os.path.getsize(out) > 0:
+            return out
+    return None
+
+
+def placeholder(size, audio: bool):
+    """Grey tile with a play or note symbol, for audio files and while thumbnails load."""
+    img = Image.new("RGB", size, (44, 44, 46))
+    d = ImageDraw.Draw(img)
+    w, h = size
+    c = (150, 150, 155)
+    if audio:
+        r = h // 7
+        d.ellipse([w // 2 - r * 2, h // 2, w // 2, h // 2 + r * 2 - 2], fill=c)
+        d.rectangle([w // 2 - 3, h // 4, w // 2, h // 2 + r], fill=c)
+        d.polygon([(w // 2, h // 4), (w // 2 + r * 2, h // 4 + r), (w // 2, h // 4 + r * 2)], fill=c)
+    else:
+        s = h // 5
+        d.polygon([(w // 2 - s // 2, h // 2 - s), (w // 2 - s // 2, h // 2 + s), (w // 2 + s, h // 2)], fill=c)
+    return img
+
+
+class ClipsTab:
+    COLUMNS = ("length", "res", "size", "date")
+
+    def __init__(self, parent, ffmpeg: str | None, load_setting, save_setting, send_to_convert=None):
+        self.parent = parent
+        self.ffmpeg = ffmpeg
+        here = os.path.dirname(ffmpeg) if ffmpeg else ""
+        self.ffprobe = os.path.join(here, "ffprobe") if ffmpeg else None
+        if self.ffprobe and not os.path.exists(self.ffprobe):
+            self.ffprobe = shutil.which("ffprobe")
+        ffplay = os.path.join(here, "ffplay") if ffmpeg else ""
+        self.ffplay = ffplay if ffplay and os.path.exists(ffplay) else shutil.which("ffplay")
+        self.load_setting, self.save_setting = load_setting, save_setting
+        self.send_to_convert = send_to_convert
+        self.clips: dict[str, dict] = {}          # iid -> clip
+        self.images: dict[str, object] = {}       # keep PhotoImages alive
+        self.msgs: "queue.Queue[tuple]" = queue.Queue()
+        self.scan_gen = 0
+        self._build()
+        self.parent.after(150, self._poll)
+        self.refresh()
+
+    # ---------- UI ----------
+    def _build(self):
+        pad = {"padx": 10, "pady": 5}
+        f = self.parent
+        f.columnconfigure(0, weight=1)
+        f.rowconfigure(1, weight=1)
+
+        top = ttk.Frame(f)
+        top.grid(row=0, column=0, columnspan=2, sticky="ew", **pad)
+        ttk.Label(top, text="Folder:").pack(side="left")
+        self.folder_var = tk.StringVar(value=self.load_setting("clips_folder", DEFAULT_FOLDER))
+        ttk.Entry(top, textvariable=self.folder_var, width=38).pack(side="left", padx=4, fill="x", expand=True)
+        ttk.Button(top, text="Choose…", command=self._choose).pack(side="left")
+        self.sub_var = tk.BooleanVar(value=self.load_setting("clips_subfolders", False))
+        ttk.Checkbutton(top, text="Include subfolders", variable=self.sub_var,
+                        command=self._on_sub).pack(side="left", padx=10)
+        ttk.Button(top, text="Refresh", command=self.refresh).pack(side="left")
+        ttk.Label(top, text="Search:").pack(side="left", padx=(14, 2))
+        self.search_var = tk.StringVar()
+        se = ttk.Entry(top, textvariable=self.search_var, width=16)
+        se.pack(side="left")
+        self.search_var.trace_add("write", lambda *a: self._populate())
+
+        style = ttk.Style()
+        style.configure("Clips.Treeview", rowheight=SMALL[1] + 8)
+        lf = ttk.Frame(f)
+        lf.grid(row=1, column=0, sticky="nsew", padx=(10, 4), pady=5)
+        self.tree = ttk.Treeview(lf, columns=self.COLUMNS, show="tree headings",
+                                 style="Clips.Treeview", selectmode="extended")
+        self.tree.heading("#0", text="Clip", command=lambda: self._sort("name"))
+        self.tree.column("#0", width=330, stretch=True, anchor="w")
+        for c, t, w in (("length", "Length", 70), ("res", "Size", 80), ("size", "File size", 80),
+                        ("date", "Date", 120)):
+            self.tree.heading(c, text=t, command=lambda c=c: self._sort(c))
+            self.tree.column(c, width=w, stretch=False, anchor="e" if c != "date" else "w")
+        sb = ttk.Scrollbar(lf, command=self.tree.yview)
+        self.tree.configure(yscrollcommand=sb.set)
+        self.tree.pack(side="left", fill="both", expand=True)
+        sb.pack(side="right", fill="y")
+        self.tree.bind("<<TreeviewSelect>>", lambda e: self._show_selected())
+        self.tree.bind("<Double-1>", lambda e: self._play())
+        self.tree.bind("<Return>", lambda e: self._play())
+        self.tree.bind("<space>", lambda e: self._play())
+
+        side = ttk.Frame(f, width=LARGE[0] + 20)
+        side.grid(row=1, column=1, sticky="ns", padx=(4, 10), pady=5)
+        self.preview = ttk.Label(side)
+        self.preview.pack(anchor="n")
+        self.title_var = tk.StringVar(value="")
+        ttk.Label(side, textvariable=self.title_var, wraplength=LARGE[0], font=("TkDefaultFont", 13, "bold"),
+                  justify="left").pack(anchor="w", pady=(8, 2))
+        self.detail_var = tk.StringVar(value="Pick a clip to see it here.")
+        ttk.Label(side, textvariable=self.detail_var, wraplength=LARGE[0], justify="left",
+                  foreground="#666").pack(anchor="w")
+        bb = ttk.Frame(side)
+        bb.pack(anchor="w", pady=10, fill="x")
+        self.play_btn = ttk.Button(bb, text="▶  Play", command=self._play)
+        self.play_btn.grid(row=0, column=0, sticky="ew", padx=(0, 6), pady=3)
+        self.qt_btn = ttk.Button(bb, text="Open in QuickTime", command=self._quicktime)
+        self.qt_btn.grid(row=0, column=1, sticky="ew", pady=3)
+        ttk.Button(bb, text="Show in Finder", command=self._reveal).grid(row=1, column=0, sticky="ew", padx=(0, 6), pady=3)
+        ttk.Button(bb, text="Convert…", command=self._convert).grid(row=1, column=1, sticky="ew", pady=3)
+        ttk.Button(bb, text="Rename…", command=self._rename).grid(row=2, column=0, sticky="ew", padx=(0, 6), pady=3)
+        ttk.Button(bb, text="Move to Trash", command=self._trash).grid(row=2, column=1, sticky="ew", pady=3)
+        bb.columnconfigure(0, weight=1)
+        bb.columnconfigure(1, weight=1)
+        ttk.Label(side, text="Player keys: Space pause • ← → skip 10 s • ↑ ↓ skip 1 min • "
+                             "F full screen • M mute • 9 / 0 volume • Q or Esc close",
+                  wraplength=LARGE[0], foreground="#888", justify="left").pack(anchor="w", pady=(6, 0))
+
+        self.status_var = tk.StringVar(value="")
+        ttk.Label(f, textvariable=self.status_var, foreground="#666").grid(
+            row=2, column=0, columnspan=2, sticky="w", padx=10, pady=(0, 8))
+        self.sort_key, self.sort_rev = self.load_setting("clips_sort", "date"), True
+        if Image:
+            self._ph_small_v = ImageTk.PhotoImage(placeholder(SMALL, False))
+            self._ph_small_a = ImageTk.PhotoImage(placeholder(SMALL, True))
+            self._ph_large_v = ImageTk.PhotoImage(placeholder(LARGE, False))
+            self._ph_large_a = ImageTk.PhotoImage(placeholder(LARGE, True))
+            self.preview.config(image=self._ph_large_v)
+
+    def _status(self, t):
+        self.status_var.set(t)
+
+    def _choose(self):
+        d = filedialog.askdirectory(initialdir=self.folder_var.get() or DEFAULT_FOLDER)
+        if d:
+            self.folder_var.set(d)
+            self.save_setting("clips_folder", d)
+            self.refresh()
+
+    def _on_sub(self):
+        self.save_setting("clips_subfolders", self.sub_var.get())
+        self.refresh()
+
+    # ---------- loading ----------
+    def refresh(self, folder: str | None = None):
+        """Rescan the folder (call after a download finishes)."""
+        if folder and os.path.abspath(folder) != os.path.abspath(self.folder_var.get()):
+            return
+        self.scan_gen += 1
+        gen = self.scan_gen
+        folder = self.folder_var.get() or DEFAULT_FOLDER
+        self._status("Looking for clips…")
+        threading.Thread(target=self._scan_worker, args=(gen, folder, self.sub_var.get()),
+                         daemon=True).start()
+
+    def _scan_worker(self, gen, folder, recursive):
+        clips = scan_folder(folder, recursive)
+        self.msgs.put(("scanned", gen, folder, clips))
+        for c in clips:                                    # details + thumbnails, newest first
+            if gen != self.scan_gen:
+                return
+            if self.ffprobe:
+                c.update(probe(self.ffprobe, c["path"]))
+            thumb = None
+            if self.ffmpeg and not c["audio_only"] and Image:
+                thumb = make_thumbnail(self.ffmpeg, c["path"], c["mtime"], c.get("duration", 0))
+            self.msgs.put(("detail", gen, c["path"], dict(c), thumb))
+        self.msgs.put(("scan_done", gen, len(clips)))
+
+    def _poll(self):
+        try:
+            for _ in range(60):
+                m = self.msgs.get_nowait()
+                if m[1] != self.scan_gen:
+                    continue
+                if m[0] == "scanned":
+                    _, _, folder, clips = m
+                    self.clips = {f"c{i}": c for i, c in enumerate(clips)}
+                    self.by_path = {c["path"]: iid for iid, c in self.clips.items()}
+                    self._populate()
+                    if not clips:
+                        self._status(f"No videos in {folder}. Downloads appear here when they finish.")
+                elif m[0] == "detail":
+                    _, _, path, c, thumb = m
+                    iid = getattr(self, "by_path", {}).get(path)
+                    if iid:
+                        self.clips[iid].update(c)
+                        if thumb and Image:
+                            try:
+                                big = Image.open(thumb).convert("RGB")
+                                self.clips[iid]["thumb"] = thumb
+                                self.images[iid + "s"] = ImageTk.PhotoImage(big.resize(SMALL, Image.LANCZOS))
+                            except Exception:  # noqa: BLE001
+                                pass
+                        if self.tree.exists(iid):
+                            self._update_row(iid)
+                        if iid in self.tree.selection():
+                            self._show_selected()
+                elif m[0] == "scan_done":
+                    n = m[2]
+                    total = sum(c["size"] for c in self.clips.values())
+                    if n:
+                        self._status(f"{n} clip{'s' if n != 1 else ''}  •  {human_size(total)}"
+                                     + ("  (showing the newest 3,000)" if n >= MAX_FILES else ""))
+        except queue.Empty:
+            pass
+        self.parent.after(150, self._poll)
+
+    # ---------- list ----------
+    def _row_values(self, c: dict):
+        res = f"{c['width']}×{c['height']}" if c.get("height") else ("audio" if c["audio_only"] else "")
+        return (human_len(c.get("duration", 0)), res, human_size(c["size"]),
+                time.strftime("%b %-d, %-I:%M %p", time.localtime(c["mtime"])))
+
+    def _image_for(self, iid: str):
+        if not Image:
+            return ""
+        c = self.clips[iid]
+        return self.images.get(iid + "s") or (self._ph_small_a if c["audio_only"] else self._ph_small_v)
+
+    def _update_row(self, iid):
+        c = self.clips[iid]
+        self.tree.item(iid, text="  " + c["name"], image=self._image_for(iid), values=self._row_values(c))
+
+    def _sorted_ids(self):
+        key = {"name": lambda i: self.clips[i]["name"].lower(),
+               "length": lambda i: self.clips[i].get("duration", 0),
+               "res": lambda i: self.clips[i].get("height", 0),
+               "size": lambda i: self.clips[i]["size"],
+               "date": lambda i: self.clips[i]["mtime"]}[self.sort_key]
+        rev = self.sort_rev if self.sort_key != "name" else not self.sort_rev
+        return sorted(self.clips, key=key, reverse=rev)
+
+    def _sort(self, key):
+        if key == self.sort_key:
+            self.sort_rev = not self.sort_rev
+        else:
+            self.sort_key, self.sort_rev = key, True
+        self.save_setting("clips_sort", key)
+        self._populate()
+
+    def _populate(self):
+        sel = set(self.tree.selection())
+        q = self.search_var.get().strip().lower()
+        for iid in self.tree.get_children():
+            self.tree.delete(iid)
+        for iid in self._sorted_ids():
+            c = self.clips[iid]
+            if q and q not in c["name"].lower():
+                continue
+            self.tree.insert("", "end", iid=iid, text="  " + c["name"], image=self._image_for(iid),
+                             values=self._row_values(c))
+        keep = [i for i in sel if self.tree.exists(i)]
+        if keep:
+            self.tree.selection_set(keep)
+
+    def _selected(self) -> list[dict]:
+        return [self.clips[i] for i in self.tree.selection() if i in self.clips]
+
+    def _show_selected(self):
+        sel = self.tree.selection()
+        if not sel or sel[0] not in self.clips:
+            return
+        c = self.clips[sel[0]]
+        self.title_var.set(c["name"])
+        bits = []
+        if c.get("duration"):
+            bits.append(human_len(c["duration"]))
+        if c.get("height"):
+            bits.append(f"{c['width']}×{c['height']}")
+        codecs = " / ".join(x for x in (c.get("vcodec", "").upper(), c.get("acodec", "").upper()) if x)
+        if codecs:
+            bits.append(codecs)
+        bits.append(human_size(c["size"]))
+        bits.append(time.strftime("%b %-d, %Y %-I:%M %p", time.localtime(c["mtime"])))
+        extra = "" if os.path.splitext(c["path"])[1].lower() in QUICKTIME_OK else \
+            "\nQuickTime can't open this format - use Play, or convert it to MP4."
+        self.detail_var.set("  •  ".join(bits) + extra)
+        self.qt_btn.config(state="normal" if not extra else "disabled")
+        if Image:
+            img = None
+            if c.get("thumb") and os.path.exists(c["thumb"]):
+                try:
+                    img = ImageTk.PhotoImage(Image.open(c["thumb"]).convert("RGB"))
+                except Exception:  # noqa: BLE001
+                    img = None
+            img = img or (self._ph_large_a if c["audio_only"] else self._ph_large_v)
+            self.images["preview"] = img
+            self.preview.config(image=img)
+
+    # ---------- actions ----------
+    def _play(self):
+        sel = self._selected()
+        if not sel:
+            return
+        c = sel[0]
+        if not os.path.exists(c["path"]):
+            self._status("That file has moved or been deleted - click Refresh.")
+            return
+        if self.ffplay:
+            cmd = [self.ffplay, "-hide_banner", "-loglevel", "error", "-autoexit",
+                   "-window_title", c["name"]]
+            if c["audio_only"]:
+                cmd += ["-showmode", "1", "-x", "640", "-y", "200"]
+            else:
+                w, h = c.get("width") or 1280, c.get("height") or 720
+                scale = min(1.0, 1280 / max(w, 1), 760 / max(h, 1))
+                cmd += ["-x", str(int(w * scale)), "-y", str(int(h * scale))]
+            subprocess.Popen(cmd + [c["path"]], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                             start_new_session=True)
+            self._status(f"Playing {c['name']}  -  Space pauses, F is full screen, Q closes.")
+        else:
+            subprocess.Popen(["open", c["path"]])
+
+    def _quicktime(self):
+        for c in self._selected()[:1]:
+            subprocess.Popen(["open", "-a", "QuickTime Player", c["path"]])
+
+    def _reveal(self):
+        sel = self._selected()
+        if sel:
+            subprocess.Popen(["open", "-R", sel[0]["path"]])
+        else:
+            subprocess.Popen(["open", self.folder_var.get()])
+
+    def _convert(self):
+        sel = self._selected()
+        if sel and self.send_to_convert:
+            self.send_to_convert([c["path"] for c in sel])
+
+    def _rename(self):
+        sel = self._selected()
+        if not sel:
+            return
+        c = sel[0]
+        base, ext = os.path.splitext(c["name"])
+        new = simpledialog.askstring("Rename", "New name:", initialvalue=base, parent=self.parent)
+        if not new or new.strip() == base:
+            return
+        new = new.strip().replace("/", "-").replace(":", "-")
+        dst = os.path.join(os.path.dirname(c["path"]), new + ext)
+        if os.path.exists(dst):
+            messagebox.showerror("Rename", f"There's already a file called {new + ext}.")
+            return
+        try:
+            os.rename(c["path"], dst)
+        except OSError as e:
+            messagebox.showerror("Rename", f"Couldn't rename it:\n{e}")
+            return
+        self._status(f"Renamed to {new + ext}.")
+        self.refresh()
+
+    def _trash(self):
+        sel = self._selected()
+        if not sel:
+            return
+        names = "\n".join("•  " + c["name"] for c in sel[:8]) + ("\n…" if len(sel) > 8 else "")
+        if not messagebox.askyesno("Move to Trash",
+                                   f"Move {len(sel)} clip{'s' if len(sel) != 1 else ''} to the Trash?\n\n"
+                                   f"{names}\n\nYou can get them back from the Trash."):
+            return
+        failed = []
+        for c in sel:
+            r = subprocess.run(["osascript", "-e",
+                                f'tell application "Finder" to delete POSIX file "{c["path"]}"'],
+                               capture_output=True, text=True)
+            if r.returncode != 0 and os.path.exists(c["path"]):
+                failed.append(c["name"])
+        if failed:
+            messagebox.showerror("Move to Trash", "Couldn't move:\n" + "\n".join(failed[:10]))
+        self._status(f"Moved {len(sel) - len(failed)} to the Trash.")
+        self.refresh()
