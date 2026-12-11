@@ -144,19 +144,25 @@ def load_setting(key: str, default):
         return default
 
 
+_SETTINGS_LOCK = threading.Lock()
+
+
 def save_setting(key: str, value):
-    try:
+    with _SETTINGS_LOCK:          # downloads running side by side may save at the same time
         try:
-            with open(SETTINGS_PATH) as f:
-                data = json.load(f)
-        except (OSError, ValueError):
-            data = {}
-        data[key] = value
-        os.makedirs(APP_SUPPORT, exist_ok=True)
-        with open(SETTINGS_PATH, "w") as f:
-            json.dump(data, f)
-    except OSError:
-        pass
+            try:
+                with open(SETTINGS_PATH) as f:
+                    data = json.load(f)
+            except (OSError, ValueError):
+                data = {}
+            data[key] = value
+            os.makedirs(APP_SUPPORT, exist_ok=True)
+            tmp = SETTINGS_PATH + ".tmp"
+            with open(tmp, "w") as f:
+                json.dump(data, f)
+            os.replace(tmp, SETTINGS_PATH)       # never leaves a half-written file
+        except OSError:
+            pass
 
 
 def should_auto_check() -> bool:
@@ -1054,13 +1060,40 @@ class DownloaderApp:
         self.status_var.set(f"Cleaned up {n} leftover files ({cleanup.human(freed)}).")
         self._log(f"Cleaned up {n} leftover files ({cleanup.human(freed)}).")
 
-    STALL_SECONDS = 45
+    STALL_SECONDS = 90
+
+    @staticmethod
+    def _disk_bytes(it: dict) -> int:
+        """How much this download has written so far (the file plus its stream chunks)."""
+        import cleanup
+        total, seen = 0, set()
+        for f in it.get("files", ()):
+            for p in [f] + cleanup.pieces_for(f):
+                if p in seen:
+                    continue
+                seen.add(p)
+                try:
+                    total += os.path.getsize(p)
+                except OSError:
+                    pass
+        return total
 
     def _q_watch(self):
         """Mark downloads that haven't moved for a while as stalled."""
         now = time.time()
         for iid, it in self.qitems.items():
-            if it["state"] != "active" or it.get("stalled"):
+            if it["state"] != "active":
+                continue
+            size = self._disk_bytes(it)
+            if size != it.get("disk", -1):          # still writing - slow, but not stuck
+                if it.get("disk", -1) >= 0 and it.get("stalled") and self.qtree.exists(iid):
+                    self.qtree.set(iid, "status", "Downloading (slow)")
+                    self._set_bar(iid, it.get("pct", 0), "downloading")
+                it["disk"] = size
+                it["seen"] = max(it.get("seen", now), now) if size else it.get("seen", now)
+                it["stalled"] = False
+                continue
+            if it.get("stalled"):
                 continue
             bar_pct, bar_kind = it.get("bar", (0, "downloading"))
             if bar_kind == "converting" or bar_pct >= 99.5:
@@ -1275,6 +1308,9 @@ class DownloaderApp:
                     self.msg_queue.put(("title", base))
                     self.msg_queue.put(("log", f"   Saving as: {base}.mp4"))
 
+            if self._try_remembered_fix(url, opts):
+                self.msg_queue.put(("done", "Cancelled." if self.cancel_requested else "Finished!"))
+                return
             e, opts = self._download_with_retry(url, opts)
             if e is not None and not self.cancel_requested and self._is_blocked(e):
                 e, opts = self._auto_unblock(url, opts, e)
@@ -1300,6 +1336,7 @@ class DownloaderApp:
                 self.sniff_broken_extractor = "unsupported url" not in str(e).lower()
                 try:
                     self._sniff_and_download(url, opts)
+                    self._remember_fix(url, {"impersonate": bool(opts.get("impersonate")), "sniff": True})
                 except FriendlyError as fe:
                     if not getattr(fe, "blocked", False) or self.cancel_requested:
                         raise
@@ -1357,9 +1394,90 @@ class DownloaderApp:
                 with self._ydl(disguised) as ydl:
                     ydl.download([url])
                 self.msg_queue.put(("log", "   Retry as Chrome worked."))
+                self._remember_fix(url, {"impersonate": True})
                 return None, disguised
             except yt_dlp.utils.DownloadError as e2:
                 return e2, disguised
+
+    # ---------- Remember what worked on each site ----------
+    FIX_DAYS = 30
+
+    @staticmethod
+    def _site_of(url: str) -> str:
+        host = (urlparse(url).netloc or "").lower().split("@")[-1].split(":")[0]
+        return host[4:] if host.startswith("www.") else host
+
+    def _remember_fix(self, url: str, fix: dict):
+        site = self._site_of(url)
+        if not site:
+            return
+        fix = {k: v for k, v in fix.items() if v}
+        if not fix:
+            return
+        if fix.get("sniff"):
+            fix["engine"] = engine_version()   # forget page digging once the engine updates
+        fix["when"] = time.time()
+        fixes = load_setting("site_fixes", {}) or {}
+        if {k: v for k, v in (fixes.get(site) or {}).items() if k != "when"} != \
+                {k: v for k, v in fix.items() if k != "when"}:
+            self.msg_queue.put(("log", f"   Remembered for {site}: {self._describe_fix(fix)}."))
+        fixes[site] = fix
+        save_setting("site_fixes", fixes)
+
+    def _forget_fix(self, url: str):
+        site = self._site_of(url)
+        fixes = load_setting("site_fixes", {}) or {}
+        if fixes.pop(site, None) is not None:
+            save_setting("site_fixes", fixes)
+
+    @staticmethod
+    def _describe_fix(fix: dict) -> str:
+        parts = []
+        if fix.get("impersonate"):
+            parts.append("look like Chrome")
+        if fix.get("browser"):
+            parts.append(f"use your {BROWSER_NAMES.get(fix['browser'], fix['browser'])} sign-in")
+        if fix.get("sniff"):
+            parts.append("dig the video out of the page")
+        return ", ".join(parts) or "nothing special"
+
+    def _try_remembered_fix(self, url: str, opts: dict) -> bool:
+        """If something special worked on this site before, go straight to it.
+        True when the download is done (or cancelled)."""
+        site = self._site_of(url)
+        fix = dict((load_setting("site_fixes", {}) or {}).get(site) or {})
+        if not fix:
+            return False
+        if time.time() - fix.get("when", 0) > self.FIX_DAYS * 86400:
+            self._forget_fix(url)
+            return False
+        if fix.get("sniff") and fix.get("engine") != engine_version():
+            fix.pop("sniff", None)           # newer engine: try the normal way again
+        o = dict(opts)
+        if fix.get("impersonate"):
+            o = self._with_browser_disguise(o) or o
+        if fix.get("browser") and not o.get("cookiesfrombrowser"):
+            o["cookiesfrombrowser"] = (fix["browser"],)
+        if o == opts and not fix.get("sniff"):
+            return False
+        self.msg_queue.put(("log", f"   Using what worked last time on {site}: {self._describe_fix(fix)}."))
+        if fix.get("sniff"):
+            self.sniff_broken_extractor = False
+            try:
+                self._sniff_and_download(url, o)
+                return True
+            except FriendlyError as fe:
+                if self.cancel_requested or "drm" in str(fe).lower():
+                    raise
+        else:
+            e = self._try_download(url, o)
+            if e is None or self.cancel_requested:
+                return True
+            if not (self._is_blocked(e) or self._is_unsupported(e)):
+                raise e
+        self._forget_fix(url)
+        self.msg_queue.put(("log", "   That stopped working - trying everything again."))
+        return False
 
     # ---------- Automatic 403 fixes (what the user would otherwise do by hand) ----------
     def _try_download(self, url: str, opts: dict):
@@ -1444,8 +1562,9 @@ class DownloaderApp:
             o = disguise({**opts, "cookiesfrombrowser": (b,)})
             e = self._try_download(url, o)
             if e is None:
-                self.msg_queue.put(("log", f"   Worked with your {BROWSER_NAMES[b]} sign-in. Tip: set "
-                                           f"'Use sign-in from' to {BROWSER_NAMES[b]} to skip these steps."))
+                self.msg_queue.put(("log", f"   Worked with your {BROWSER_NAMES[b]} sign-in - the app will "
+                                           "use it right away for this site next time."))
+                self._remember_fix(url, {"impersonate": bool(o.get("impersonate")), "browser": b})
                 return None, o
             if self._cookie_problem(e) and not self._is_blocked(e):
                 self.msg_queue.put(("log", f"      couldn't read {BROWSER_NAMES[b]}'s sign-in - skipping."))
@@ -1467,6 +1586,8 @@ class DownloaderApp:
                 break
             try:
                 self._sniff_and_download(url, o)
+                self._remember_fix(url, {"impersonate": bool(o.get("impersonate")), "sniff": True,
+                                         "browser": (o.get("cookiesfrombrowser") or (None,))[0]})
                 return None, o
             except FriendlyError as fe:
                 last = str(fe)
