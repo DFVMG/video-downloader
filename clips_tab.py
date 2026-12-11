@@ -218,9 +218,11 @@ class ClipsTab:
         right = ttk.Frame(self.panes)
         self.panes.add(left, weight=1)
         self.panes.add(right, weight=0)
-        self.panes.bind("<ButtonRelease-1>", lambda e: self.save_setting(
-            "clips_sash", self.panes.sashpos(0)))
-        f.after(300, self._restore_sash)
+        self._sash_ready = False
+        # Place the divider once the tab is really on screen (it measures 1 px wide while
+        # hidden behind another tab), and never let the list be squeezed out of sight.
+        self.panes.bind("<Configure>", lambda e: self._keep_list_visible())
+        self.panes.bind("<ButtonRelease-1>", lambda e: self._save_sash())
 
         # --- left: column toggles + list ---
         shown = self.load_setting("clips_columns", list(self.COLUMNS))
@@ -325,13 +327,42 @@ class ClipsTab:
         import atexit
         atexit.register(self.player.close)
 
-    def _restore_sash(self):
+    LIST_MIN, VIEWER_MIN = 240, 420
+
+    def _sash_limits(self, total: int) -> tuple[int, int]:
+        lo = self.LIST_MIN
+        hi = max(lo, total - self.VIEWER_MIN)
+        return lo, hi
+
+    def _keep_list_visible(self):
         try:
             total = self.panes.winfo_width()
-            want = self.load_setting("clips_sash", None)
-            if not want or want < 200 or want > total - 300:
-                want = max(260, total - (LARGE[0] + 30))
-            self.panes.sashpos(0, int(want))
+            if total < self.LIST_MIN + self.VIEWER_MIN:   # not laid out / still hidden
+                return
+            lo, hi = self._sash_limits(total)
+            if not self._sash_ready:
+                want = self.load_setting("clips_sash", None)
+                if not isinstance(want, (int, float)) or not lo <= want <= hi:
+                    want = total - (LARGE[0] + 30)       # default: viewer at full size
+                self.panes.sashpos(0, int(min(max(want, lo), hi)))
+                self._sash_ready = True
+                return
+            pos = self.panes.sashpos(0)
+            if pos < lo or pos > hi:
+                self.panes.sashpos(0, int(min(max(pos, lo), hi)))
+        except Exception:  # noqa: BLE001
+            pass
+
+    def _save_sash(self):
+        try:
+            total = self.panes.winfo_width()
+            pos = self.panes.sashpos(0)
+            lo, hi = self._sash_limits(total)
+            if pos < lo or pos > hi:
+                self.panes.sashpos(0, int(min(max(pos, lo), hi)))
+                pos = self.panes.sashpos(0)
+            if lo <= pos <= hi:
+                self.save_setting("clips_sash", int(pos))
         except Exception:  # noqa: BLE001
             pass
 
