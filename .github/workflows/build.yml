@@ -115,6 +115,9 @@ jobs:
           echo "App launched OK"
 
       - name: Updater self-test (download, unpack and verify the current release)
+        # Downloads the PREVIOUS release through GitHub's API without logging in, which
+        # shared Mac runners sometimes get rate-limited on - so it never blocks a release.
+        continue-on-error: true
         run: |
           python -c "
           import app_update as u
