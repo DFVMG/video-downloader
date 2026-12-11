@@ -94,6 +94,7 @@ jobs:
             --hidden-import app_update \
             --hidden-import pdf_export \
             --hidden-import clips_tab \
+            --hidden-import inline_player \
             --collect-data certifi \
             video_downloader.py
           codesign --force --deep --sign - "dist/#1 Video App.app"

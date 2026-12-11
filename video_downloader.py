@@ -367,8 +367,8 @@ class DownloaderApp:
     def __init__(self, root: tk.Tk):
         self.root = root
         self.root.title(APP_TITLE)
-        self.root.geometry("980x680")
-        self.root.minsize(600, 460)
+        self.root.geometry("1100x760")
+        self.root.minsize(860, 560)
 
         self._tl = threading.local()                 # which download a thread belongs to
         self.msg_queue: "queue.Queue[tuple]" = _ItemQueue(self._tl)

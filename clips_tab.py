@@ -37,7 +37,7 @@ VIDEO_EXT = {".mp4", ".mkv", ".webm", ".mov", ".m4v", ".avi", ".ts", ".mpg", ".m
 AUDIO_EXT = {".mp3", ".m4a", ".aac", ".flac", ".wav", ".aiff", ".ogg", ".opus", ".wma",
              ".ac3", ".wv", ".mka", ".spx"}
 QUICKTIME_OK = {".mp4", ".mov", ".m4v", ".mp3", ".m4a", ".aac", ".wav", ".aiff"}
-SMALL, LARGE = (128, 72), (400, 225)
+SMALL, LARGE = (112, 63), (560, 315)       # list thumbnail, viewer
 MAX_FILES = 3000
 
 
@@ -117,12 +117,12 @@ def probe(ffprobe: str, path: str) -> dict:
 
 
 def thumb_path(path: str, mtime: float) -> str:
-    key = hashlib.sha1(f"{path}|{mtime}".encode()).hexdigest()[:20]
+    key = hashlib.sha1(f"{path}|{mtime}|{LARGE[0]}x{LARGE[1]}".encode()).hexdigest()[:20]
     return os.path.join(THUMB_DIR, key + ".jpg")
 
 
 def make_thumbnail(ffmpeg: str, path: str, mtime: float, duration: float) -> str | None:
-    """A 400x225 frame from ~10% into the clip (cached). None for audio/unreadable."""
+    """A viewer-sized frame from ~10% into the clip (cached). None for audio/unreadable."""
     out = thumb_path(path, mtime)
     if os.path.exists(out):
         return out
@@ -161,8 +161,12 @@ def placeholder(size, audio: bool):
     return img
 
 
+COLUMN_INFO = (("length", "Length", 62), ("res", "Size", 78), ("size", "File size", 74),
+               ("date", "Date", 112))
+
+
 class ClipsTab:
-    COLUMNS = ("length", "res", "size", "date")
+    COLUMNS = tuple(c for c, _, _ in COLUMN_INFO)
 
     def __init__(self, parent, ffmpeg: str | None, load_setting, save_setting, send_to_convert=None):
         self.parent = parent
@@ -179,6 +183,8 @@ class ClipsTab:
         self.images: dict[str, object] = {}       # keep PhotoImages alive
         self.msgs: "queue.Queue[tuple]" = queue.Queue()
         self.scan_gen = 0
+        self.loaded_path = None
+        self._dragging = False
         self._build()
         self.parent.after(150, self._poll)
         self.refresh()
@@ -191,10 +197,10 @@ class ClipsTab:
         f.rowconfigure(1, weight=1)
 
         top = ttk.Frame(f)
-        top.grid(row=0, column=0, columnspan=2, sticky="ew", **pad)
+        top.grid(row=0, column=0, sticky="ew", **pad)
         ttk.Label(top, text="Folder:").pack(side="left")
         self.folder_var = tk.StringVar(value=self.load_setting("clips_folder", DEFAULT_FOLDER))
-        ttk.Entry(top, textvariable=self.folder_var, width=38).pack(side="left", padx=4, fill="x", expand=True)
+        ttk.Entry(top, textvariable=self.folder_var, width=30).pack(side="left", padx=4, fill="x", expand=True)
         ttk.Button(top, text="Choose…", command=self._choose).pack(side="left")
         self.sub_var = tk.BooleanVar(value=self.load_setting("clips_subfolders", False))
         ttk.Checkbutton(top, text="Include subfolders", variable=self.sub_var,
@@ -202,20 +208,40 @@ class ClipsTab:
         ttk.Button(top, text="Refresh", command=self.refresh).pack(side="left")
         ttk.Label(top, text="Search:").pack(side="left", padx=(14, 2))
         self.search_var = tk.StringVar()
-        se = ttk.Entry(top, textvariable=self.search_var, width=16)
-        se.pack(side="left")
+        ttk.Entry(top, textvariable=self.search_var, width=14).pack(side="left")
         self.search_var.trace_add("write", lambda *a: self._populate())
+
+        # list on the left, viewer on the right; drag the divider to resize
+        self.panes = ttk.Panedwindow(f, orient="horizontal")
+        self.panes.grid(row=1, column=0, sticky="nsew", padx=10, pady=5)
+        left = ttk.Frame(self.panes)
+        right = ttk.Frame(self.panes)
+        self.panes.add(left, weight=1)
+        self.panes.add(right, weight=0)
+        self.panes.bind("<ButtonRelease-1>", lambda e: self.save_setting(
+            "clips_sash", self.panes.sashpos(0)))
+        f.after(300, self._restore_sash)
+
+        # --- left: column toggles + list ---
+        shown = self.load_setting("clips_columns", list(self.COLUMNS))
+        self.col_vars = {}
+        cols = ttk.Frame(left)
+        cols.pack(fill="x", pady=(0, 4))
+        ttk.Label(cols, text="Show:", foreground="#666").pack(side="left")
+        for c, label, _ in COLUMN_INFO:
+            v = tk.BooleanVar(value=c in shown)
+            self.col_vars[c] = v
+            ttk.Checkbutton(cols, text=label, variable=v, command=self._apply_columns).pack(side="left", padx=(6, 0))
 
         style = ttk.Style()
         style.configure("Clips.Treeview", rowheight=SMALL[1] + 8)
-        lf = ttk.Frame(f)
-        lf.grid(row=1, column=0, sticky="nsew", padx=(10, 4), pady=5)
+        lf = ttk.Frame(left)
+        lf.pack(fill="both", expand=True)
         self.tree = ttk.Treeview(lf, columns=self.COLUMNS, show="tree headings",
                                  style="Clips.Treeview", selectmode="extended")
         self.tree.heading("#0", text="Clip", command=lambda: self._sort("name"))
-        self.tree.column("#0", width=330, stretch=True, anchor="w")
-        for c, t, w in (("length", "Length", 70), ("res", "Size", 80), ("size", "File size", 80),
-                        ("date", "Date", 120)):
+        self.tree.column("#0", width=250, minwidth=160, stretch=True, anchor="w")
+        for c, t, w in COLUMN_INFO:
             self.tree.heading(c, text=t, command=lambda c=c: self._sort(c))
             self.tree.column(c, width=w, stretch=False, anchor="e" if c != "date" else "w")
         sb = ttk.Scrollbar(lf, command=self.tree.yview)
@@ -225,37 +251,62 @@ class ClipsTab:
         self.tree.bind("<<TreeviewSelect>>", lambda e: self._show_selected())
         self.tree.bind("<Double-1>", lambda e: self._play())
         self.tree.bind("<Return>", lambda e: self._play())
-        self.tree.bind("<space>", lambda e: self._play())
+        self.tree.bind("<space>", lambda e: (self._toggle(), "break")[1])
+        self.tree.bind("<Left>", lambda e: (self.player.skip(-10), "break")[1])
+        self.tree.bind("<Right>", lambda e: (self.player.skip(10), "break")[1])
+        self.tree.bind("f", lambda e: self._fullscreen())
+        self._apply_columns()
 
-        side = ttk.Frame(f, width=LARGE[0] + 20)
-        side.grid(row=1, column=1, sticky="ns", padx=(4, 10), pady=5)
-        self.preview = ttk.Label(side)
-        self.preview.pack(anchor="n")
+        # --- right: the viewer ---
+        screen = tk.Frame(right, width=LARGE[0], height=LARGE[1], background="#1c1c1e")
+        screen.pack(anchor="n", padx=(8, 0))
+        screen.pack_propagate(False)
+        self.preview = tk.Label(screen, background="#1c1c1e", borderwidth=0)
+        self.preview.pack(fill="both", expand=True)
+        self.preview.bind("<Button-1>", lambda e: self._toggle())
+        self.preview.bind("<Double-Button-1>", lambda e: self._fullscreen())
+
+        ctl = ttk.Frame(right)
+        ctl.pack(fill="x", padx=(8, 0), pady=(6, 0))
+        self.play_btn = ttk.Button(ctl, text="▶ Play", width=8, command=self._toggle)
+        self.play_btn.pack(side="left")
+        ttk.Button(ctl, text="−10s", width=5, command=lambda: self.player.skip(-10)).pack(side="left", padx=(4, 0))
+        ttk.Button(ctl, text="+10s", width=5, command=lambda: self.player.skip(10)).pack(side="left", padx=(2, 6))
+        self.time_var = tk.StringVar(value="0:00 / 0:00")
+        self.seek_var = tk.DoubleVar(value=0.0)
+        self.seek = ttk.Scale(ctl, from_=0, to=1, variable=self.seek_var, orient="horizontal",
+                              command=self._on_drag)
+        self.seek.pack(side="left", fill="x", expand=True)
+        self.seek.bind("<ButtonPress-1>", lambda e: setattr(self, "_dragging", True))
+        self.seek.bind("<ButtonRelease-1>", self._on_seek_release)
+        ttk.Label(ctl, textvariable=self.time_var, width=12, anchor="e").pack(side="left", padx=(6, 0))
+        ttk.Button(ctl, text="⤢ Full screen", command=self._fullscreen).pack(side="left", padx=(6, 0))
+
+        info = ttk.Frame(right)
+        info.pack(fill="x", padx=(8, 0))
         self.title_var = tk.StringVar(value="")
-        ttk.Label(side, textvariable=self.title_var, wraplength=LARGE[0], font=("TkDefaultFont", 13, "bold"),
+        ttk.Label(info, textvariable=self.title_var, wraplength=LARGE[0], font=("TkDefaultFont", 13, "bold"),
                   justify="left").pack(anchor="w", pady=(8, 2))
-        self.detail_var = tk.StringVar(value="Pick a clip to see it here.")
-        ttk.Label(side, textvariable=self.detail_var, wraplength=LARGE[0], justify="left",
+        self.detail_var = tk.StringVar(value="Pick a clip to watch it here.")
+        ttk.Label(info, textvariable=self.detail_var, wraplength=LARGE[0], justify="left",
                   foreground="#666").pack(anchor="w")
-        bb = ttk.Frame(side)
-        bb.pack(anchor="w", pady=10, fill="x")
-        self.play_btn = ttk.Button(bb, text="▶  Play", command=self._play)
-        self.play_btn.grid(row=0, column=0, sticky="ew", padx=(0, 6), pady=3)
+        bb = ttk.Frame(info)
+        bb.pack(anchor="w", pady=8, fill="x")
         self.qt_btn = ttk.Button(bb, text="Open in QuickTime", command=self._quicktime)
-        self.qt_btn.grid(row=0, column=1, sticky="ew", pady=3)
-        ttk.Button(bb, text="Show in Finder", command=self._reveal).grid(row=1, column=0, sticky="ew", padx=(0, 6), pady=3)
-        ttk.Button(bb, text="Convert…", command=self._convert).grid(row=1, column=1, sticky="ew", pady=3)
-        ttk.Button(bb, text="Rename…", command=self._rename).grid(row=2, column=0, sticky="ew", padx=(0, 6), pady=3)
-        ttk.Button(bb, text="Move to Trash", command=self._trash).grid(row=2, column=1, sticky="ew", pady=3)
-        bb.columnconfigure(0, weight=1)
-        bb.columnconfigure(1, weight=1)
-        ttk.Label(side, text="Player keys: Space pause • ← → skip 10 s • ↑ ↓ skip 1 min • "
-                             "F full screen • M mute • 9 / 0 volume • Q or Esc close",
-                  wraplength=LARGE[0], foreground="#888", justify="left").pack(anchor="w", pady=(6, 0))
+        self.qt_btn.grid(row=0, column=0, sticky="ew", padx=(0, 6), pady=2)
+        ttk.Button(bb, text="Show in Finder", command=self._reveal).grid(row=0, column=1, sticky="ew", padx=(0, 6), pady=2)
+        ttk.Button(bb, text="Convert…", command=self._convert).grid(row=0, column=2, sticky="ew", pady=2)
+        ttk.Button(bb, text="Rename…", command=self._rename).grid(row=1, column=0, sticky="ew", padx=(0, 6), pady=2)
+        ttk.Button(bb, text="Move to Trash", command=self._trash).grid(row=1, column=1, sticky="ew", padx=(0, 6), pady=2)
+        for i in range(3):
+            bb.columnconfigure(i, weight=1)
+        ttk.Label(info, text="Click the picture or press Space to play/pause • ← → skip 10 s • "
+                             "double-click or F for full screen (Space pauses, Q or Esc closes it)",
+                  wraplength=LARGE[0], foreground="#888", justify="left").pack(anchor="w")
 
         self.status_var = tk.StringVar(value="")
         ttk.Label(f, textvariable=self.status_var, foreground="#666").grid(
-            row=2, column=0, columnspan=2, sticky="w", padx=10, pady=(0, 8))
+            row=2, column=0, sticky="w", padx=10, pady=(0, 8))
         self.sort_key, self.sort_rev = self.load_setting("clips_sort", "date"), True
         if Image:
             self._ph_small_v = ImageTk.PhotoImage(placeholder(SMALL, False))
@@ -263,6 +314,69 @@ class ClipsTab:
             self._ph_large_v = ImageTk.PhotoImage(placeholder(LARGE, False))
             self._ph_large_a = ImageTk.PhotoImage(placeholder(LARGE, True))
             self.preview.config(image=self._ph_large_v)
+
+        from inline_player import InlinePlayer
+        self.player = InlinePlayer(self.preview, self.ffmpeg, self.ffplay, LARGE,
+                                   on_time=self._on_time, on_state=self._on_state)
+        import atexit
+        atexit.register(self.player.close)
+
+    def _restore_sash(self):
+        try:
+            total = self.panes.winfo_width()
+            want = self.load_setting("clips_sash", None)
+            if not want or want < 200 or want > total - 300:
+                want = max(260, total - (LARGE[0] + 30))
+            self.panes.sashpos(0, int(want))
+        except Exception:  # noqa: BLE001
+            pass
+
+    def _apply_columns(self):
+        shown = [c for c in self.COLUMNS if self.col_vars[c].get()]
+        self.tree["displaycolumns"] = shown
+        self.save_setting("clips_columns", shown)
+
+    # ---------- player glue ----------
+    def _on_time(self, pos, dur):
+        self.time_var.set(f"{human_len(pos) or '0:00'} / {human_len(dur) or '0:00'}")
+        if not self._dragging:
+            self.seek.config(to=max(dur, 0.1))
+            self.seek_var.set(pos)
+
+    def _on_state(self, state):
+        self.play_btn.config(text="❚❚ Pause" if state == "playing" else "▶ Play")
+
+    def _on_drag(self, value):
+        if self._dragging:
+            v = float(value)
+            self.time_var.set(f"{human_len(v) or '0:00'} / {human_len(self.player.duration) or '0:00'}")
+
+    def _on_seek_release(self, event):
+        self._dragging = False
+        self.player.seek(float(self.seek_var.get()))
+
+    def _load_selected_into_player(self) -> bool:
+        """Make sure the selected clip is the one in the player. False if nothing is selected."""
+        sel = self.tree.selection()
+        if not sel or sel[0] not in self.clips:
+            return bool(self.player.path)
+        c = self.clips[sel[0]]
+        if c["path"] != self.loaded_path:
+            self.player.load(c["path"], c.get("duration", 0), bool(c.get("vcodec")),
+                             bool(c.get("acodec")) or c["audio_only"])
+            self.loaded_path = c["path"]
+        return True
+
+    def _toggle(self):
+        if self._load_selected_into_player():
+            self.player.toggle()
+
+    def _fullscreen(self):
+        if self._load_selected_into_player():
+            if not self.player.fullscreen():
+                self._play_external()
+            else:
+                self._status("Playing full screen - Space pauses, Q or Esc closes it.")
 
     def _status(self, t):
         self.status_var.set(t)
@@ -283,6 +397,9 @@ class ClipsTab:
         """Rescan the folder (call after a download finishes)."""
         if folder and os.path.abspath(folder) != os.path.abspath(self.folder_var.get()):
             return
+        if folder is None:
+            self.player.stop()
+            self.loaded_path = None
         self.scan_gen += 1
         gen = self.scan_gen
         folder = self.folder_var.get() or DEFAULT_FOLDER
@@ -331,6 +448,9 @@ class ClipsTab:
                                 pass
                         if self.tree.exists(iid):
                             self._update_row(iid)
+                        if path == self.loaded_path and self.player.state == "stopped" \
+                                and self.player.pos == 0:
+                            self.loaded_path = None           # reload with full details
                         if iid in self.tree.selection():
                             self._show_selected()
                 elif m[0] == "scan_done":
@@ -399,6 +519,10 @@ class ClipsTab:
         if not sel or sel[0] not in self.clips:
             return
         c = self.clips[sel[0]]
+        if c["path"] != self.loaded_path:
+            self.player.stop()
+            self.loaded_path = None
+            self._load_selected_into_player()
         self.title_var.set(c["name"])
         bits = []
         if c.get("duration"):
@@ -423,10 +547,17 @@ class ClipsTab:
                     img = None
             img = img or (self._ph_large_a if c["audio_only"] else self._ph_large_v)
             self.images["preview"] = img
-            self.preview.config(image=img)
+            if self.player.state == "stopped" and self.player.pos == 0:
+                self.preview.config(image=img)
 
     # ---------- actions ----------
     def _play(self):
+        """Play the selected clip in the viewer."""
+        if self._load_selected_into_player():
+            if self.player.state != "playing":
+                self.player.play()
+
+    def _play_external(self):
         sel = self._selected()
         if not sel:
             return
