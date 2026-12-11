@@ -933,6 +933,7 @@ class DownloaderApp:
             parts.append(f"{active} downloading")
         if waiting:
             parts.append(f"{waiting} waiting")
+        done += getattr(self, "q_done_total", 0)
         if done:
             parts.append(f"{done} done")
         if failed:
@@ -950,6 +951,16 @@ class DownloaderApp:
             else:
                 self.qitems.pop(iid, None)
             self.qtree.delete(iid)
+        self._q_update_count()
+
+    def _q_drop_finished(self, iid: str):
+        """A finished download leaves the queue on its own (failed ones stay for Retry)."""
+        if self.qitems.get(iid, {}).get("state") != "done":
+            return
+        self.qitems.pop(iid, None)
+        if self.qtree.exists(iid):
+            self.qtree.delete(iid)
+        self.q_done_total = getattr(self, "q_done_total", 0) + 1
         self._q_update_count()
 
     def _q_clear_finished(self):
@@ -1769,6 +1780,8 @@ class DownloaderApp:
                     last = it.get("bar", (0, "idle"))[0]
                     if it["state"] == "done":
                         self._set_bar(iid, 100, "done", "  100%")
+                        # show the green bar for a moment, then take it off the list
+                        self.root.after(1500, lambda i=iid: self._q_drop_finished(i))
                     elif it["state"] == "failed":
                         self._set_bar(iid, last, "failed")
                     else:
