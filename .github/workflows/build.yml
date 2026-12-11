@@ -23,8 +23,16 @@ jobs:
         include:
           - runner: macos-latest       # Apple Silicon
             arch: arm64
+            name: arm64
+          - runner: macos-26           # Apple Silicon, newer macOS image
+            arch: arm64
+            name: arm64-b
+          - runner: macos-15           # Apple Silicon, macOS 15 image
+            arch: arm64
+            name: arm64-c
           - runner: macos-15-intel     # Intel (runs on Apple Silicon via Rosetta)
             arch: intel
+            name: intel
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 45
     steps:
@@ -161,14 +169,14 @@ jobs:
       - name: Package
         run: |
           ditto -c -k --keepParent "dist/#1 Video App.app" "Video-Downloader-Mac.zip"
-          cp codec-test-results.txt codec-test-results-${{ matrix.arch }}.txt
+          cp codec-test-results.txt codec-test-results-${{ matrix.name }}.txt
 
       - uses: actions/upload-artifact@v4
         with:
-          name: mac-${{ matrix.arch }}
+          name: mac-${{ matrix.name }}
           path: |
             Video-Downloader-Mac.zip
-            codec-test-results-${{ matrix.arch }}.txt
+            codec-test-results-${{ matrix.name }}.txt
 
   release:
     # Publishes whichever Mac build finished (prefers Apple Silicon).
@@ -184,12 +192,14 @@ jobs:
         run: |
           set -euo pipefail
           ls -R dl || true
-          if [ -f dl/mac-arm64/Video-Downloader-Mac.zip ]; then SRC=arm64
-          elif [ -f dl/mac-intel/Video-Downloader-Mac.zip ]; then SRC=intel
-          else echo "No Mac build finished - GitHub had no Mac available. Push again later."; exit 1; fi
+          SRC=""
+          for n in arm64 arm64-b arm64-c intel; do
+            if [ -f "dl/mac-$n/Video-Downloader-Mac.zip" ]; then SRC=$n; break; fi
+          done
+          if [ -z "$SRC" ]; then echo "No Mac build finished - GitHub had no Mac available. Push again later."; exit 1; fi
           cp "dl/mac-$SRC/Video-Downloader-Mac.zip" Video-Downloader-Mac.zip
           cp "dl/mac-$SRC/codec-test-results-$SRC.txt" codec-test-results.txt
-          if [ "$SRC" = arm64 ]; then
+          if [ "$SRC" != intel ]; then
             echo "note=Native Apple Silicon build (M1 and newer)." >> "$GITHUB_OUTPUT"
           else
             echo "note=Intel build - also runs on Apple Silicon Macs through Rosetta (macOS may offer to install it the first time; click Install)." >> "$GITHUB_OUTPUT"
