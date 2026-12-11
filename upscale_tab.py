@@ -297,7 +297,7 @@ def ai_upscale(ffmpeg, src, dst, info, w, h, method, cleanup, sharpen, encoders,
 # ---------------------------------------------------------------------------
 # Before/after preview of one frame
 # ---------------------------------------------------------------------------
-PREVIEW_W, PREVIEW_H = 420, 280
+PREVIEW_W, PREVIEW_H = 384, 216
 
 
 def _grab_png(cmd) -> bytes:
@@ -387,16 +387,32 @@ class UpscaleTab:
     def _build(self):
         f = self.parent
         f.columnconfigure(0, weight=1)
-        f.rowconfigure(0, weight=1)
+        f.rowconfigure(1, weight=1)
 
+        # --- the two main buttons, always at the top ---
+        act = ttk.Frame(f)
+        act.grid(row=0, column=0, sticky="ew", padx=10, pady=(10, 4))
+        act.columnconfigure(3, weight=1)
+        ttk.Button(act, text="📂  Choose clip…", command=self._add_files, width=16).grid(row=0, column=0)
+        self.start_btn = ttk.Button(act, text="▶  Start", command=self._start, width=12)
+        self.start_btn.grid(row=0, column=1, padx=(8, 0))
+        self.cancel_btn = ttk.Button(act, text="Cancel", command=self._cancel, state="disabled")
+        self.cancel_btn.grid(row=0, column=2, padx=(6, 0))
+        self.progress = ttk.Progressbar(act, maximum=100)
+        self.progress.grid(row=0, column=3, sticky="ew", padx=(12, 0))
+        self.status_var = tk.StringVar(value="Click 'Choose clip…', pick a size, then click Start.")
+        ttk.Label(act, textvariable=self.status_var, foreground="#444").grid(
+            row=1, column=0, columnspan=4, sticky="w", pady=(6, 0))
+
+        # --- chosen clips ---
         top = ttk.Frame(f)
-        top.grid(row=0, column=0, sticky="nsew", padx=10, pady=(8, 4))
+        top.grid(row=1, column=0, sticky="nsew", padx=10, pady=4)
         top.columnconfigure(0, weight=1)
         top.rowconfigure(0, weight=1)
         cols = ("name", "now", "after", "status")
-        self.tree = ttk.Treeview(top, columns=cols, show="headings", height=5, selectmode="extended")
-        for c, t, w, st in (("name", "Video", 330, True), ("now", "Now", 110, False),
-                            ("after", "Will become", 120, False), ("status", "Status", 230, False)):
+        self.tree = ttk.Treeview(top, columns=cols, show="headings", height=4, selectmode="extended")
+        for c, t, w, st in (("name", "Clip", 330, True), ("now", "Now", 110, False),
+                            ("after", "Will become", 140, False), ("status", "Status", 230, False)):
             self.tree.heading(c, text=t)
             self.tree.column(c, width=w, stretch=st, anchor="w")
         sb = ttk.Scrollbar(top, command=self.tree.yview)
@@ -406,12 +422,12 @@ class UpscaleTab:
         self.tree.bind("<<TreeviewSelect>>", lambda e: self._clear_preview())
         side = ttk.Frame(top)
         side.grid(row=0, column=2, sticky="n", padx=(8, 0))
-        for text, cmd in (("Add videos…", self._add_files), ("Remove", self._remove),
-                          ("Clear", self._clear), ("Show in Finder", self._reveal)):
+        for text, cmd in (("Remove", self._remove), ("Clear", self._clear), ("Show in Finder", self._reveal)):
             ttk.Button(side, text=text, command=cmd, width=14).pack(fill="x", pady=2)
 
+        # --- settings ---
         opts = ttk.LabelFrame(f, text="Settings")
-        opts.grid(row=1, column=0, sticky="ew", padx=10, pady=4)
+        opts.grid(row=2, column=0, sticky="ew", padx=10, pady=4)
         inner = ttk.Frame(opts)
         inner.pack(fill="x", padx=8, pady=4)
         self.size_var = self._combo(inner, "Make it:", SIZES, "upscale_size", "1080p Full HD", 0, 0)
@@ -426,33 +442,25 @@ class UpscaleTab:
         self._ai_note = ai_note
         self._update_hint()
 
+        # --- before/after preview (fixed pixel size so it never pushes the rest away) ---
         prev = ttk.LabelFrame(f, text="Preview - a close-up of one frame")
-        prev.grid(row=2, column=0, sticky="ew", padx=10, pady=4)
+        prev.grid(row=3, column=0, sticky="ew", padx=10, pady=(4, 10))
         pv = ttk.Frame(prev)
         pv.pack(fill="x", padx=8, pady=4)
-        ttk.Button(pv, text="Preview selected video", command=self._preview).grid(
-            row=0, column=0, columnspan=2, sticky="w", pady=(0, 4))
-        self.prev_note = tk.StringVar(value="Pick a video above and click Preview to compare before and after.")
-        ttk.Label(pv, textvariable=self.prev_note, foreground="#666").grid(row=0, column=1, sticky="w", padx=(190, 0))
-        self.before_lbl = tk.Label(pv, bg="#1d1d1d", width=PREVIEW_W, height=PREVIEW_H)
-        self.after_lbl = tk.Label(pv, bg="#1d1d1d", width=PREVIEW_W, height=PREVIEW_H)
-        self.before_lbl.grid(row=1, column=0, padx=(0, 8))
-        self.after_lbl.grid(row=1, column=1)
-        ttk.Label(pv, text="Before (just enlarged)").grid(row=2, column=0)
-        ttk.Label(pv, text="After (upscaled)").grid(row=2, column=1)
-
-        bot = ttk.Frame(f)
-        bot.grid(row=3, column=0, sticky="ew", padx=10, pady=(4, 10))
-        bot.columnconfigure(0, weight=1)
-        self.progress = ttk.Progressbar(bot, maximum=100)
-        self.progress.grid(row=0, column=0, sticky="ew", padx=(0, 8))
-        self.start_btn = ttk.Button(bot, text="Upscale", command=self._start)
-        self.start_btn.grid(row=0, column=1)
-        self.cancel_btn = ttk.Button(bot, text="Cancel", command=self._cancel, state="disabled")
-        self.cancel_btn.grid(row=0, column=2, padx=(6, 0))
-        self.status_var = tk.StringVar(value="Add an older video, pick a size, and click Upscale.")
-        ttk.Label(bot, textvariable=self.status_var, foreground="#444").grid(
-            row=1, column=0, columnspan=3, sticky="w", pady=(4, 0))
+        ttk.Button(pv, text="Preview selected clip", command=self._preview).grid(row=0, column=0, sticky="w")
+        self.prev_note = tk.StringVar(value="Choose a clip, then click Preview to compare before and after.")
+        ttk.Label(pv, textvariable=self.prev_note, foreground="#666").grid(row=0, column=1, sticky="w", padx=(10, 0))
+        boxes = []
+        for col, caption in ((0, "Before (just enlarged)"), (1, "After")):
+            box = tk.Frame(pv, width=PREVIEW_W, height=PREVIEW_H, bg="#1d1d1d")
+            box.grid(row=1, column=col, padx=(0, 8) if col == 0 else 0, pady=(6, 0), sticky="w")
+            box.grid_propagate(False)
+            box.pack_propagate(False)
+            lbl = tk.Label(box, bg="#1d1d1d", bd=0)
+            lbl.pack(fill="both", expand=True)
+            ttk.Label(pv, text=caption).grid(row=2, column=col, sticky="w")
+            boxes.append(lbl)
+        self.before_lbl, self.after_lbl = boxes
 
     def _value(self, var, choices):
         return dict(choices).get(var.get(), choices[0][1])
@@ -506,7 +514,7 @@ class UpscaleTab:
     def _add_files(self):
         # No file-type filter: on macOS a long type list can grey out every file.
         # Anything that isn't a video is skipped after choosing.
-        paths = filedialog.askopenfilenames(title="Choose videos to upscale")
+        paths = filedialog.askopenfilenames(title="Choose clips to upscale")
         self.add_paths(paths)
 
     def add_paths(self, paths):
@@ -538,7 +546,7 @@ class UpscaleTab:
         if skipped:
             self._status("Skipped (no video in it): " + ", ".join(skipped[:4]) + ("…" if len(skipped) > 4 else ""))
         elif chosen:
-            self._status(f"Added {len(chosen)} video{'s' if len(chosen) != 1 else ''}. Pick a size and click Upscale.")
+            self._status(f"Added {len(chosen)} clip{'s' if len(chosen) != 1 else ''}. Pick a size and click ▶ Start.")
 
     def _remove(self):
         if self.worker and self.worker.is_alive():
@@ -565,8 +573,8 @@ class UpscaleTab:
     # ----- preview -----
     def _clear_preview(self):
         self._imgs = []
-        self.before_lbl.config(image="", width=PREVIEW_W, height=PREVIEW_H)
-        self.after_lbl.config(image="", width=PREVIEW_W, height=PREVIEW_H)
+        self.before_lbl.config(image="")
+        self.after_lbl.config(image="")
 
     def _preview(self):
         sel = [i for i in self.tree.selection() if i in self.files]
@@ -598,7 +606,7 @@ class UpscaleTab:
             im = Image.open(io.BytesIO(data)).convert("RGB")
             ph = ImageTk.PhotoImage(im)
             imgs.append(ph)
-            lbl.config(image=ph, width=im.width, height=im.height)
+            lbl.config(image=ph)
         self._imgs = imgs
 
     # ----- running -----
@@ -608,7 +616,7 @@ class UpscaleTab:
         items = [(iid, self.files[iid]) for iid in self.tree.get_children()
                  if iid in self.files and self.files[iid]["info"].get("has_video")]
         if not items:
-            messagebox.showinfo("Upscale", "Click 'Add videos…' to choose what to upscale.")
+            messagebox.showinfo("Upscale", "Click 'Choose clip…' first to pick the video to upscale.")
             return
         job = self._job()
         self.cancel = False
