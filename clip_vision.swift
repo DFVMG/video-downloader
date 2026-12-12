@@ -83,7 +83,9 @@ final class SoundCollector: NSObject, SNResultsObserving {
 }
 
 func analyzeSound(_ path: String) -> [String: Any] {
-    guard #available(macOS 12.0, *) else { return ["sounds": [:], "error": "needs macOS 12"] }
+    guard #available(macOS 12.0, *) else {
+        return ["sounds": [String: Double](), "error": "needs macOS 12"]
+    }
     do {
         let req = try SNClassifySoundRequest(classifierIdentifier: .version1)
         let analyzer = try SNAudioFileAnalyzer(url: URL(fileURLWithPath: path))
@@ -98,20 +100,21 @@ func analyzeSound(_ path: String) -> [String: Any] {
         }
         return ["sounds": share, "windows": col.windows]
     } catch {
-        return ["sounds": [:], "error": "\(error)"]
+        return ["sounds": [String: Double](), "error": "\(error)"]
     }
 }
 
 let args = Array(CommandLine.arguments.dropFirst())
 guard let mode = args.first else {
-    emit(["error": "usage: clip_vision image <files> | sound <file> | version"])
+    emit(["error": "usage: clip_vision image <files> | sound <file> | version"] as [String: Any])
     exit(1)
 }
 switch mode {
 case "image":
     emit(args.dropFirst().map { analyzeImage($0) })
 case "sound":
-    emit(args.count > 1 ? analyzeSound(args[1]) : ["sounds": [:]])
+    let noSound: [String: Any] = ["sounds": [String: Double]()]
+    emit(args.count > 1 ? analyzeSound(args[1]) : noSound)
 case "version":
     var soundOK = false
     if #available(macOS 12.0, *) { soundOK = true }
