@@ -30,7 +30,7 @@ try:  # the UI part is optional so the self-test can run headless
 except Exception:  # noqa: BLE001
     tk = ttk = filedialog = messagebox = None
 
-from convert_tab import available_encoders, run_ffmpeg
+from media_kit.converter.convert_tab import available_encoders, run_ffmpeg
 
 VIDEO_EXTS = (".mp4", ".mkv", ".mov", ".m4v", ".avi", ".wmv", ".flv", ".webm", ".mpg", ".mpeg",
               ".ts", ".m2ts", ".mts", ".3gp", ".vob", ".ogv", ".divx", ".dv", ".asf", ".rm", ".rmvb")
@@ -222,6 +222,8 @@ def find_ai() -> tuple[str, str] | None:
         roots.append(sys._MEIPASS)
     roots += [os.path.dirname(os.path.abspath(sys.executable)),
               os.path.dirname(os.path.abspath(__file__)), os.getcwd()]
+    from media_kit.core.paths import REPO_ROOT
+    roots.append(REPO_ROOT)
     for r in roots:
         for d in (os.path.join(r, "realesrgan"), r):
             exe, models = os.path.join(d, AI_BIN), os.path.join(d, "models")

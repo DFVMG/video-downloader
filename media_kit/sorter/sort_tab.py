@@ -43,8 +43,8 @@ try:
 except Exception:  # noqa: BLE001
     Image = ImageTk = None
 
-import clips_tab
-from clips_tab import human_len, human_size
+from media_kit.clips import clips_tab
+from media_kit.clips.clips_tab import human_len, human_size
 
 APP_SUPPORT = clips_tab.APP_SUPPORT
 CACHE_PATH = os.path.join(APP_SUPPORT, "identify-cache.json")
@@ -864,6 +864,8 @@ def find_helper(ffmpeg: str | None) -> str | None:
     if getattr(sys, "_MEIPASS", None):
         here.append(sys._MEIPASS)
     here.append(os.path.dirname(os.path.abspath(__file__)))
+    from media_kit.core.paths import REPO_ROOT
+    here.append(REPO_ROOT)
     for d in here:
         p = os.path.join(d, "clip_vision")
         if os.path.isfile(p) and os.access(p, os.X_OK):
@@ -1964,7 +1966,7 @@ class SortTab:
             messagebox.showinfo("Identify music", "Click Identify clips first - only clips with sound "
                                 "are used." if not self.items else "None of these clips have sound.")
             return
-        import music
+        from media_kit.sorter import music
         win = tk.Toplevel(self.parent)
         win.title("Identify music")
         win.geometry("900x560")

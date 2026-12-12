@@ -28,7 +28,7 @@ try:
 except Exception:  # noqa: BLE001
     Image = ImageDraw = ImageTk = None
 
-APP_SUPPORT = os.path.expanduser("~/Library/Application Support/Video Downloader")
+from media_kit.core.paths import APP_SUPPORT  # noqa: E402 - per-app folder (media_kit.configure)
 THUMB_DIR = os.path.join(APP_SUPPORT, "thumbnails")
 DEFAULT_FOLDER = os.path.join(os.path.expanduser("~"), "Downloads")
 
@@ -299,7 +299,7 @@ class ClipsTab:
         meter_canvas = tk.Canvas(stage, width=46, height=LARGE[1], background="#1c1c1e",
                                  highlightthickness=0, borderwidth=0)
         meter_canvas.pack(side="left", padx=(4, 0))
-        from audio_meter import AudioMeter
+        from media_kit.clips.audio_meter import AudioMeter
         self.meter = AudioMeter(meter_canvas, LARGE[1])
         self.levels = None
         self.preview = tk.Label(screen, background="#1c1c1e", borderwidth=0)
@@ -363,7 +363,7 @@ class ClipsTab:
             self._ph_large_a = ImageTk.PhotoImage(placeholder(LARGE, True))
             self.preview.config(image=self._ph_large_v)
 
-        from inline_player import InlinePlayer
+        from media_kit.clips.inline_player import InlinePlayer
         self.player = InlinePlayer(self.preview, self.ffmpeg, self.ffplay, LARGE,
                                    on_time=self._on_time, on_state=self._on_state)
         import atexit
@@ -526,7 +526,7 @@ class ClipsTab:
             self.loaded_path = c["path"]
             if self.levels is not None:
                 self.levels.cancel()
-            from audio_meter import LevelIndex
+            from media_kit.clips.audio_meter import LevelIndex
             self.levels = LevelIndex(self.ffmpeg, c["path"]) if has_audio else None
         return True
 

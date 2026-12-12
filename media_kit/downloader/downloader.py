@@ -29,7 +29,9 @@ from urllib.parse import urljoin, urlparse
 # --- Download engine (yt-dlp), with self-update support ---------------------
 # A newer engine downloaded by the app lives here and is preferred over the
 # copy built into the app. If it ever fails to load, the built-in one is used.
-APP_SUPPORT = os.path.expanduser("~/Library/Application Support/Video Downloader")
+from media_kit.core.paths import APP_SUPPORT, FROZEN  # noqa: E402
+from media_kit.core.settings import load_setting, save_setting  # noqa: E402,F401
+from media_kit.core.tools import find_ffmpeg, find_deno  # noqa: E402,F401
 ENGINE_PATH = os.path.join(APP_SUPPORT, "yt-dlp-engine.zip")
 LAST_CHECK_PATH = os.path.join(APP_SUPPORT, "last-engine-check")
 ENGINE_RELEASE_API = "https://api.github.com/repos/yt-dlp/yt-dlp/releases/latest"
@@ -133,38 +135,6 @@ def update_engine(force: bool = False) -> tuple[bool, str]:
     return True, f"Download engine updated to {latest} - reopen the app to use it."
 
 
-SETTINGS_PATH = os.path.join(APP_SUPPORT, "settings.json")
-
-
-def load_setting(key: str, default):
-    try:
-        with open(SETTINGS_PATH) as f:
-            return json.load(f).get(key, default)
-    except (OSError, ValueError):
-        return default
-
-
-_SETTINGS_LOCK = threading.Lock()
-
-
-def save_setting(key: str, value):
-    with _SETTINGS_LOCK:          # downloads running side by side may save at the same time
-        try:
-            try:
-                with open(SETTINGS_PATH) as f:
-                    data = json.load(f)
-            except (OSError, ValueError):
-                data = {}
-            data[key] = value
-            os.makedirs(APP_SUPPORT, exist_ok=True)
-            tmp = SETTINGS_PATH + ".tmp"
-            with open(tmp, "w") as f:
-                json.dump(data, f)
-            os.replace(tmp, SETTINGS_PATH)       # never leaves a half-written file
-        except OSError:
-            pass
-
-
 def should_auto_check() -> bool:
     try:
         return time.time() - os.path.getmtime(LAST_CHECK_PATH) > 20 * 3600
@@ -217,7 +187,6 @@ IFRAME_SKIP = ("doubleclick", "googletag", "googlesyndication", "facebook.com/pl
                "twitter.com/widgets", "recaptcha", "about:blank", "disqus", "chat")
 
 
-FROZEN = getattr(sys, "frozen", False)   # True when running as the packaged .app
 BROWSER_APPS = (   # (cookie name, app bundles that mean it's installed) - Firefox first: no Keychain prompt
     ("firefox", ("Firefox.app",)),
     ("chrome", ("Google Chrome.app",)),
@@ -243,28 +212,6 @@ def installed_browsers() -> list[str]:
 
 UPDATE_HINT = ("click 'Update engine'" if FROZEN
                else 'update yt-dlp: pip install -U "yt-dlp[default]"')
-
-
-def find_deno() -> str | None:
-    """Deno - the JavaScript helper the download engine needs to solve YouTube's puzzles.
-    Bundled inside the app; also found if it's installed on the Mac."""
-    candidates = []
-    if FROZEN and hasattr(sys, "_MEIPASS"):
-        candidates.append(os.path.join(sys._MEIPASS, "deno", "deno"))  # type: ignore[attr-defined]
-    candidates.append(os.path.join(os.path.dirname(os.path.abspath(__file__)), "deno", "deno"))
-    found = shutil.which("deno")
-    if found:
-        candidates.append(found)
-    candidates += [os.path.expanduser("~/.deno/bin/deno"), "/opt/homebrew/bin/deno", "/usr/local/bin/deno"]
-    for c in candidates:
-        if c and os.path.isfile(c):
-            if not os.access(c, os.X_OK):
-                try:
-                    os.chmod(c, 0o755)
-                except OSError:
-                    continue
-            return c
-    return None
 
 
 DENO = find_deno()
@@ -302,22 +249,6 @@ class EngineLog:
 
     def error(self, msg):
         pass
-
-
-def find_ffmpeg() -> str | None:
-    """Locate ffmpeg. Apps opened from Finder don't get the Terminal's PATH,
-    so also check where Homebrew and MacPorts put it."""
-    candidates = []
-    if FROZEN and hasattr(sys, "_MEIPASS"):
-        candidates.append(os.path.join(sys._MEIPASS, "ffmpeg"))  # type: ignore[attr-defined]
-    found = shutil.which("ffmpeg")
-    if found:
-        candidates.append(found)
-    candidates += ["/opt/homebrew/bin/ffmpeg", "/usr/local/bin/ffmpeg", "/opt/local/bin/ffmpeg"]
-    for c in candidates:
-        if c and os.path.isfile(c) and os.access(c, os.X_OK):
-            return c
-    return None
 
 
 class FriendlyError(Exception):
@@ -466,18 +397,21 @@ def make_mp4_postprocessor(app):
 
 
 class DownloaderApp:
-    def __init__(self, root: tk.Tk):
-        self.root = root
-        self.root.title(APP_TITLE)
-        self.root.geometry("1100x760")
-        self.root.minsize(860, 560)
+    """The Videos tab (plugin 'downloader'). `parent` is the tab's frame; `ctx` is the
+    shell's PluginContext (see media_kit/core/shell.py)."""
+
+    def __init__(self, parent, ctx=None):
+        self.frame = parent
+        self.ctx = ctx
+        self.root = parent.winfo_toplevel()
+        self.app_title = ctx.app_title if ctx else APP_TITLE
 
         self._tl = threading.local()                 # which download a thread belongs to
         self.msg_queue: "queue.Queue[tuple]" = _ItemQueue(self._tl)
         self.worker: threading.Thread | None = None  # unused; kept for older code paths
         self.qitems: dict[str, dict] = {}      # queue row id -> {"url", "opts", "state"}
         self._qseq = 0
-        self.ffmpeg_path = find_ffmpeg()
+        self.ffmpeg_path = (ctx.ffmpeg if ctx else None) or find_ffmpeg()
         self.has_ffmpeg = self.ffmpeg_path is not None
 
         self._build_ui()
@@ -497,7 +431,7 @@ class DownloaderApp:
                 threading.Thread(target=self._auto_update, daemon=True).start()
         if FROZEN:
             try:
-                import app_update
+                from media_kit.core import app_update
                 self._log(f"App version: build {app_update.build_info().get('build', '?')}")
                 if app_update.should_check():
                     threading.Thread(target=self._check_app_update, args=(False,), daemon=True).start()
@@ -506,6 +440,10 @@ class DownloaderApp:
         if not self.has_ffmpeg:
             self._log("Note: ffmpeg not found. Streamed videos, MP3 conversion and quality "
                       "above ~720p need it. Install it in Terminal:  brew install ffmpeg")
+
+    def is_busy(self) -> bool:
+        """Downloads running or waiting (the shell asks before quitting/updating)."""
+        return any(i["state"] in ("active", "waiting") for i in self.qitems.values())
 
     # ---------- per-download state (each download thread sees its own) ----------
     def _my_item(self) -> dict | None:
@@ -585,93 +523,8 @@ class DownloaderApp:
     # ---------- UI ----------
     def _build_ui(self):
         pad = {"padx": 10, "pady": 6}
-        self.notebook = ttk.Notebook(self.root)
-        self.notebook.pack(fill="both", expand=True, padx=8, pady=8)
-
-        frm = ttk.Frame(self.notebook)
-        self.notebook.add(frm, text="  Videos  ")
+        frm = self.frame
         frm.columnconfigure(1, weight=1)
-
-        tor = ttk.Frame(self.notebook)
-        self.notebook.add(tor, text="  Torrents  ")
-        try:
-            from torrent_tab import TorrentTab
-            self.torrents = TorrentTab(tor, load_setting, save_setting)
-        except Exception as e:  # noqa: BLE001 - never let the torrent tab break the video tab
-            ttk.Label(tor, text=f"The Torrents tab couldn't start:\n{e}",
-                      justify="left").pack(padx=20, pady=20, anchor="w")
-        conv = ttk.Frame(self.notebook)
-        self.notebook.add(conv, text="  Convert  ")
-        try:
-            from convert_tab import ConvertTab
-            self.converter = ConvertTab(conv, self.ffmpeg_path, load_setting, save_setting)
-        except Exception as e:  # noqa: BLE001 - never let the converter break the other tabs
-            ttk.Label(conv, text=f"The Convert tab couldn't start:\n{e}",
-                      justify="left").pack(padx=20, pady=20, anchor="w")
-        clips = ttk.Frame(self.notebook)
-        self.notebook.add(clips, text="  Clips  ")
-        try:
-            from clips_tab import ClipsTab
-
-            def send_to_convert(paths):
-                if getattr(self, "converter", None):
-                    self.converter.add_paths(paths)
-                    self.notebook.select(conv)
-
-            def send_to_upscale(paths):
-                if getattr(self, "upscaler", None):
-                    self.upscaler.add_paths(paths)
-                    self.notebook.select(up)
-
-            self.clips = ClipsTab(clips, self.ffmpeg_path, load_setting, save_setting, send_to_convert,
-                                  send_to_upscale)
-        except Exception as e:  # noqa: BLE001 - never let the viewer break the other tabs
-            ttk.Label(clips, text=f"The Clips tab couldn't start:\n{e}",
-                      justify="left").pack(padx=20, pady=20, anchor="w")
-        up = ttk.Frame(self.notebook)
-        self.notebook.add(up, text="  Upscale  ")
-        try:
-            from upscale_tab import UpscaleTab
-            self.upscaler = UpscaleTab(up, self.ffmpeg_path, load_setting, save_setting)
-
-            def upscaled(path):
-                if getattr(self, "clips", None):
-                    self.clips.refresh(os.path.dirname(path))
-            self.upscaler.on_finished = upscaled
-        except Exception as e:  # noqa: BLE001 - never let the upscaler break the other tabs
-            ttk.Label(up, text=f"The Upscale tab couldn't start:\n{e}",
-                      justify="left").pack(padx=20, pady=20, anchor="w")
-        srt = ttk.Frame(self.notebook)
-        self.notebook.add(srt, text="  Sort  ")
-        try:
-            from sort_tab import SortTab
-
-            def open_in_clips(path):
-                if getattr(self, "clips", None):
-                    self.notebook.select(clips)
-                    if os.path.isdir(path):
-                        self.clips.show_folder(path)
-                    else:
-                        self.clips.show_path(path)
-
-            def clips_folder():
-                c = getattr(self, "clips", None)
-                return c.folder_var.get() if c else self.folder_var.get()
-
-            def sorted_done():
-                if getattr(self, "clips", None):
-                    self.clips.refresh()
-            self.sorter = SortTab(srt, self.ffmpeg_path, load_setting, save_setting, open_in_clips,
-                                  clips_folder, sorted_done)
-        except Exception as e:  # noqa: BLE001 - never let the sorter break the other tabs
-            ttk.Label(srt, text=f"The Sort tab couldn't start:\n{e}",
-                      justify="left").pack(padx=20, pady=20, anchor="w")
-        try:
-            self.notebook.select(int(load_setting("last_tab", 0) or 0))
-        except tk.TclError:
-            pass
-        self.notebook.bind("<<NotebookTabChanged>>", lambda e: save_setting(
-            "last_tab", self.notebook.index(self.notebook.select())))
 
         ttk.Label(frm, text="Page link or search:").grid(row=0, column=0, sticky="w", **pad)
         self.url_var = tk.StringVar()
@@ -852,7 +705,7 @@ class DownloaderApp:
     def _export_log_pdf(self):
         text = self.log.get("1.0", "end").strip()
         if not text:
-            messagebox.showinfo(APP_TITLE, "The log is empty - nothing to export.")
+            messagebox.showinfo(self.app_title, "The log is empty - nothing to export.")
             return
         stamp = time.strftime("%Y-%m-%d %H-%M")
         path = filedialog.asksaveasfilename(
@@ -863,10 +716,10 @@ class DownloaderApp:
         if not path:
             return
         try:
-            from pdf_export import text_to_pdf
-            pages = text_to_pdf(text, path, "#1 Video App log")
+            from media_kit.core.pdf_export import text_to_pdf
+            pages = text_to_pdf(text, path, f"{self.app_title} log")
         except Exception as e:  # noqa: BLE001
-            messagebox.showerror(APP_TITLE, f"Couldn't save the PDF:\n{e}")
+            messagebox.showerror(self.app_title, f"Couldn't save the PDF:\n{e}")
             return
         self.status_var.set(f"Saved {os.path.basename(path)} ({pages} page{'s' if pages != 1 else ''}).")
         import subprocess
@@ -951,13 +804,13 @@ class DownloaderApp:
         """Add the link (with the current settings) to the queue, then keep going."""
         url = self.url_var.get().strip()
         if not url:
-            messagebox.showwarning(APP_TITLE, "Paste a video page link or type what to search for.")
+            messagebox.showwarning(self.app_title, "Paste a video page link or type what to search for.")
             return
         folder = self.folder_var.get()
         try:
             os.makedirs(folder, exist_ok=True)
         except OSError as e:
-            messagebox.showerror(APP_TITLE, f"Can't use that folder:\n{e}")
+            messagebox.showerror(self.app_title, f"Can't use that folder:\n{e}")
             return
         if any(it["url"] == url and it["state"] in ("waiting", "active") for it in self.qitems.values()):
             self.status_var.set("That link is already in the queue.")
@@ -1088,7 +941,7 @@ class DownloaderApp:
         if not files:
             return
         busy = self._busy_files()
-        import cleanup
+        from media_kit.core import cleanup
 
         def work():
             pieces = set()
@@ -1108,7 +961,7 @@ class DownloaderApp:
     def _sweep_leftovers(self, auto: bool):
         """Find leftovers of unfinished downloads in the download folder and remove them.
         auto: quietly, only ones untouched for 15 minutes. Button: asks first."""
-        import cleanup
+        from media_kit.core import cleanup
         folder = self.folder_var.get()
         busy = self._busy_files()
         if auto:
@@ -1141,7 +994,7 @@ class DownloaderApp:
         count = sum(len(g["delete"]) + len(g["trash"]) for g in groups)
         names = "\n".join("•  " + g["name"] for g in groups[:8]) + ("\n…" if len(groups) > 8 else "")
         if not messagebox.askyesno(
-                APP_TITLE,
+                self.app_title,
                 f"Found leftovers of {len(groups)} unfinished download{'s' if len(groups) != 1 else ''} "
                 f"({count} files, {cleanup.human(total)}):\n\n{names}\n\nRemove them? Stream chunks are "
                 "deleted; any .part file goes to the Trash. Finished videos aren't touched."):
@@ -1156,7 +1009,7 @@ class DownloaderApp:
     @staticmethod
     def _disk_bytes(it: dict) -> int:
         """How much this download has written so far (the file plus its stream chunks)."""
-        import cleanup
+        from media_kit.core import cleanup
         total, seen = 0, set()
         for f in it.get("files", ()):
             for p in [f] + cleanup.pieces_for(f):
@@ -2015,7 +1868,7 @@ class DownloaderApp:
         elif d.get("status") == "finished" and d.get("postprocessor") == "MoveFiles":
             # remember where this file came from, for the Sort tab
             try:
-                import sort_tab
+                from media_kit.sorter import sort_tab
                 it = self._my_item()
                 sort_tab.record_download(d.get("info_dict") or {}, (it or {}).get("url", ""))
             except Exception:  # noqa: BLE001 - never let this break a download
@@ -2048,7 +1901,7 @@ class DownloaderApp:
     # ---------- App updates (no browser download = no security prompt) ----------
     def _check_app_update(self, manual: bool):
         try:
-            import app_update
+            from media_kit.core import app_update
             if not FROZEN:
                 if manual:
                     self.msg_queue.put(("status", "App updates only work in the packaged app."))
@@ -2064,7 +1917,7 @@ class DownloaderApp:
             self.msg_queue.put(("status", "You have the newest version of the app."))
 
     def _install_app_update(self, rel: dict):
-        import app_update
+        from media_kit.core import app_update
 
         def work():
             try:
@@ -2131,8 +1984,9 @@ class DownloaderApp:
             if it and it["state"] != "removed":
                 if text == "Finished!":
                     it["state"], label = "done", "✓ Done"
-                    if getattr(self, "clips", None):
-                        self.clips.refresh(os.path.dirname(it["opts"].get("outtmpl", "")) or None)
+                    clips = self.ctx.get("clips") if self.ctx else None
+                    if clips:
+                        clips.refresh(os.path.dirname(it["opts"].get("outtmpl", "")) or None)
                     self._sweep_leftovers(auto=True)
                 elif text == "Cancelled.":
                     it["state"], label = "cancelled", "Cancelled"
@@ -2176,29 +2030,21 @@ class DownloaderApp:
                     self._log(msg[1])
                 elif kind == "app_update_available":
                     rel = msg[1]
-                    busy = bool(self._active_ids()) or \
-                        any(i["state"] == "waiting" for i in self.qitems.values()) or \
-                        (getattr(getattr(self, "converter", None), "worker", None) is not None
-                         and self.converter.worker.is_alive()) or \
-                        (getattr(getattr(self, "upscaler", None), "worker", None) is not None
-                         and self.upscaler.worker.is_alive())
+                    busy = self.is_busy() or bool(self.ctx and self.ctx.busy(but=self))
                     if busy:
                         self._log(f"A new version (build {rel['build']}) is ready - click "
                                   "'Check for app update' when your download finishes.")
                     elif messagebox.askyesno(
-                            APP_TITLE,
-                            f"A new version of #1 Video App is available (build {rel['build']}).\n\n"
+                            self.app_title,
+                            f"A new version of {self.app_title} is available (build {rel['build']}).\n\n"
                             "Update now? The app will close, update itself and reopen in a few seconds."):
                         self._install_app_update(rel)
                 elif kind == "app_update_ready":
                     # Quit right away so the updater can swap the app - don't wait for the
                     # torrent engine to finish saying goodbye to trackers.
                     def _quit_now():
-                        try:
-                            if getattr(self, "torrents", None) and self.torrents.engine:
-                                self.torrents.engine.save()
-                        except Exception:  # noqa: BLE001
-                            pass
+                        if self.ctx:
+                            self.ctx.quit_for_update()      # plugins save, then quit
                         try:
                             self.root.destroy()
                         finally:
@@ -2211,154 +2057,3 @@ class DownloaderApp:
         except queue.Empty:
             pass
         self.root.after(100, self._poll_queue)
-
-
-def main():
-    if "--update-now" in sys.argv:          # used by the build's end-to-end update test
-        import app_update
-        rel = app_update.check()
-        if not rel:
-            print("update test: no newer version found")
-            sys.exit(2)
-        print(f"update test: installed build {app_update.build_info().get('build')} -> "
-              f"downloading build {rel['build']}")
-        new_app = app_update.download_and_verify(rel)
-        print("update test: downloaded and verified", new_app)
-        app_update.install_and_relaunch(new_app)
-        print("update test: handed off to the swap helper; quitting")
-        os._exit(0)
-    if "--selftest" in sys.argv:            # used by the build to check bundling
-        from torrent_tab import selftest
-        print(f"video engine: yt-dlp {engine_version()} ({ENGINE_SOURCE}); ffmpeg: {find_ffmpeg()}")
-        disguise = DownloaderApp._with_browser_disguise({})
-        print(f"browser disguise for 403 retries: {'OK' if disguise else 'NOT AVAILABLE'}")
-        deno_ver = ""
-        if DENO:
-            try:
-                import subprocess as _sp
-                deno_ver = _sp.run([DENO, "--version"], capture_output=True, text=True,
-                                   timeout=60).stdout.splitlines()[0]
-            except Exception as _e:  # noqa: BLE001
-                deno_ver = f"won't run: {_e}"
-        try:
-            import yt_dlp_ejs  # noqa: F401
-            ejs = "bundled"
-        except Exception:  # noqa: BLE001
-            ejs = "MISSING"
-        print(f"YouTube helper: deno {DENO or 'MISSING'} ({deno_ver}); challenge scripts (yt-dlp-ejs): {ejs}")
-        if "--youtube" in sys.argv:
-            try:
-                with yt_dlp.YoutubeDL({"quiet": True, "skip_download": True,
-                                       "js_runtimes": {"deno": {"path": DENO}} if DENO else None}) as ydl:
-                    info = ydl.extract_info("https://www.youtube.com/watch?v=jNQXAC9IVRw", download=False)
-                print(f"YouTube test: OK - {len(info.get('formats') or [])} formats, "
-                      f"best {max((f.get('height') or 0) for f in info.get('formats') or [{}])}p")
-            except Exception as _e:  # noqa: BLE001
-                print(f"YouTube test: couldn't check from this machine ({str(_e)[:200]})")
-        print(f"auto 403 fixes: browsers found on this Mac = {installed_browsers() or 'none'}; "
-              f"engine reload available = {callable(reload_engine)}")
-        rc = selftest()
-        import convert_tab as ct
-        import subprocess as sp
-        import tempfile
-        ff = find_ffmpeg()
-        support = ct.load_support()
-        print(f"converter: {len(ct.available_encoders(ff))} encoders; support table "
-              f"{'bundled' if support else 'MISSING'}")
-        t = tempfile.mkdtemp()
-        src = os.path.join(t, "s.mkv")
-        sp.run([ff, "-y", "-loglevel", "error", "-f", "lavfi", "-i", "testsrc2=size=320x240:rate=25",
-                "-f", "lavfi", "-i", "sine", "-t", "1", "-c:v", "ffv1", "-c:a", "pcm_s16le", src], check=True)
-        fp = os.path.join(os.path.dirname(ff), "ffprobe")
-        info = ct.probe(fp, src)
-        for cont, vc, ac in (("mp4", "h264", "aac"), ("mov", "prores", "pcm16"), ("mp3", "copy", "mp3")):
-            cmd = ct.build_command(ff, src, os.path.join(t, "o." + cont), cont, vc, ac, 2, 0, 0, True,
-                                   ct.available_encoders(ff), info)
-            ok, err = ct.run_ffmpeg(cmd, info["duration"])
-            print(f"converter {cont}/{vc}/{ac}: {'OK' if ok else 'FAILED ' + err[-200:]}")
-            rc |= 0 if ok else 1
-        import clips_tab
-        ffplay = os.path.join(os.path.dirname(ff), "ffplay")
-        print(f"clip player (ffplay): {'OK' if os.path.exists(ffplay) else 'MISSING'}")
-        thumb = clips_tab.make_thumbnail(ff, src, os.path.getmtime(src), 1.0)
-        found = clips_tab.scan_folder(t)
-        okclips = bool(thumb) and any(c["name"] == "s.mkv" for c in found)
-        print(f"clips viewer: {'OK' if okclips else 'FAILED'} (thumbnail + folder scan)")
-        rc |= 0 if okclips else 1
-        from pdf_export import text_to_pdf
-        pdf = os.path.join(t, "log.pdf")
-        pages = text_to_pdf("→ test line ✓\n" * 200, pdf, "Self-test log")
-        with open(pdf, "rb") as fh:
-            okpdf = fh.read(5) == b"%PDF-" and pages >= 2
-        print(f"log PDF export: {'OK' if okpdf else 'FAILED'} ({pages} pages)")
-        rc |= 0 if okpdf else 1
-        import upscale_tab
-        rc |= 1 if upscale_tab.selftest(ff) else 0
-        import sort_tab
-        rc |= 1 if sort_tab.selftest(ff) else 0
-        sys.exit(rc if support else 1)
-    if "--uitest" in sys.argv:              # used by the build: open every tab and use the Sort tab
-        root = tk.Tk()
-        app = DownloaderApp(root)
-        root.update()
-        problems = [n for n in ("torrents", "converter", "clips", "upscaler", "sorter")
-                    if not getattr(app, n, None)]
-        if not problems:
-            import sort_tab
-            import subprocess as sp
-            import tempfile
-            ff = find_ffmpeg()
-            t = tempfile.mkdtemp()
-            src = os.path.join(t, "ui test.mp4")
-            sp.run([ff, "-y", "-loglevel", "error", "-f", "lavfi", "-i", "testsrc2=size=640x360:rate=25",
-                    "-t", "3", "-pix_fmt", "yuv420p", src], check=True)
-            st = app.sorter
-            info = sort_tab.identify(ff, st.ffprobe, st.helper, src)
-            st.items = {"x1": info, "x2": dict(info, path=src, name="copy.mp4")}
-            sort_tab.group_duplicates(list(st.items.values()))
-            st._refresh_filters()
-            st._populate()
-            st.tree.selection_set(("x1",))
-            st._show()
-            root.update()
-            for _ in range(20):
-                root.update()
-                time.sleep(0.1)
-            text = st.info.get("1.0", "end")
-            print("Sort tab list rows:", len(st.tree.get_children()), "| filters:", len(st.show_box["values"]))
-            print("Sort tab info starts:", text.splitlines()[0])
-            if len(st.tree.get_children()) != 2 or "WHAT'S IN IT" not in text:
-                problems.append("sort tab list")
-            st.folder_var.set(t)
-            st.start()
-            for _ in range(600):
-                root.update()
-                time.sleep(0.05)
-                if not st.busy and st.items and not any(c.get("pending") for c in st.items.values()):
-                    break
-            for _ in range(20):
-                root.update()
-                time.sleep(0.05)
-            print("Thumbnail grid: tiles", len(st.tiles), "| pictures", len(st.gimgs), "| selected",
-                  len(st.tree.selection()), "of", len(st.tree.get_children()))
-            if not st.tiles or len(st.tree.selection()) != len(st.tree.get_children()) or not st.gimgs:
-                problems.append("thumbnail grid")
-            app.notebook.select(app.notebook.tabs()[-1])
-            root.update()
-            app.clips.show_folder(t)
-            root.update()
-        print("UI test:", "OK" if not problems else f"FAILED {problems}")
-        root.destroy()
-        sys.exit(1 if problems else 0)
-    root = tk.Tk()
-    if sys.platform.startswith("linux"):
-        try:
-            ttk.Style().theme_use("clam")
-        except tk.TclError:
-            pass
-    DownloaderApp(root)
-    root.mainloop()
-
-
-if __name__ == "__main__":
-    main()

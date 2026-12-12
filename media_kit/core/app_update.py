@@ -23,14 +23,14 @@ import time
 import urllib.request
 
 BUNDLE_ID = "com.dfvmg.videodownloader"
-APP_SUPPORT = os.path.expanduser("~/Library/Application Support/Video Downloader")
+from media_kit.core.paths import APP_SUPPORT  # noqa: E402 - per-app folder (media_kit.configure)
 LAST_CHECK = os.path.join(APP_SUPPORT, "last-app-update-check")
 
 
 def build_info() -> dict:
-    here = getattr(sys, "_MEIPASS", os.path.dirname(os.path.abspath(__file__)))
+    from media_kit.core.paths import resource
     try:
-        with open(os.path.join(here, "build_info.json")) as f:
+        with open(resource("build_info.json")) as f:
             return json.load(f)
     except (OSError, ValueError):
         return {"build": 0, "repo": "DFVMG/video-downloader"}

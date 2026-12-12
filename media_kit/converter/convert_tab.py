@@ -462,8 +462,8 @@ def run_ffmpeg(cmd: list[str], duration: float, on_progress=None, is_cancelled=N
 # Support table (which combinations passed the build's test-encode)
 # ---------------------------------------------------------------------------
 def load_support() -> dict | None:
-    here = getattr(sys, "_MEIPASS", os.path.dirname(os.path.abspath(__file__)))
-    path = os.path.join(here, "codec_support.json")
+    from media_kit.core.paths import resource
+    path = resource("codec_support.json")
     try:
         with open(path) as f:
             return json.load(f)

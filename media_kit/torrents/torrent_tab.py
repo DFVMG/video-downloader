@@ -24,7 +24,7 @@ except Exception as e:  # noqa: BLE001
     lt = None
     LT_ERROR = str(e)
 
-APP_SUPPORT = os.path.expanduser("~/Library/Application Support/Video Downloader")
+from media_kit.core.paths import APP_SUPPORT  # noqa: E402 - per-app folder (media_kit.configure)
 TORRENT_DIR = os.path.join(APP_SUPPORT, "torrents")
 STATE_FILE = os.path.join(TORRENT_DIR, "list.json")
 DEFAULT_FOLDER = os.path.join(os.path.expanduser("~"), "Downloads")
