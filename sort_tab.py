@@ -1233,6 +1233,83 @@ def plan_details_rename(clips: list[dict]) -> list[tuple[str, str]]:
     return plan
 
 
+MOVIE_JUNK = re.compile(
+    r"(?i)^(?:\d{3,4}p|2160|1080|720|480|4k|2k|uhd|hdr|hdr10|dv|dolby|vision|bluray|blu-ray|brrip|bdrip|"
+    r"web-?dl|webrip|web|hdtv|dvdrip|dvd|hdrip|remux|x264|x265|h264|h265|hevc|avc|aac\d?(?:\.\d)?|ac3|dts|"
+    r"ddp?\d?(?:\.\d)?|atmos|truehd|5\.1|7\.1|2\.0|10bit|8bit|proper|repack|extended|unrated|"
+    r"remastered|imax|internal|limited|multi|subs?|yts.*|yify|rarbg|evo|ion10|psa|galaxyrg|tgx)$")
+YEAR = re.compile(r"^\(?((?:19|20)\d{2})\)?$")
+
+
+def parse_movie_name(name: str) -> dict:
+    """'Shang-Chi.And.The.Legend.Of.The.Ten.Rings.2021.1080p.BluRay.x264.AAC5.1-[YTS.MX].mkv'
+    -> {'title': 'Shang-Chi And The Legend Of The Ten Rings', 'year': '2021', 'quality': '1080'}"""
+    stem = decode_name(os.path.splitext(name)[0])
+    already = re.fullmatch(r"(.+?)_((?:19|20)\d{2})_(\d{3,4})(?: \(\d+\))?", stem)
+    if already:                                          # one of our own names already
+        return {"title": already.group(1), "year": already.group(2), "quality": already.group(3)}
+    qm = re.search(r"(?i)(?<![0-9])(\d{3,4})p(?![a-z0-9])", stem) or \
+        re.search(r"(?<![0-9.])(2160|1080|720|480)(?![0-9])", stem)
+    quality = qm.group(1) if qm else ""
+    s = re.sub(r"\[[^\]]*\]", " ", stem)                 # [YTS.MX], [1080p], [WEBRip] ...
+    s = re.sub(r"(?<!\d)(\d)\.(\d)(?!\d)", lambda m: m.group(1) + "\x00" + m.group(2), s)  # keep 5.1
+    s = re.sub(r"[._]", " ", s).replace("\x00", ".")       # every other dot is a space
+    s = re.sub(r"-(?=\s*$)", " ", s)
+    toks = s.split()
+    # the title ends at the first piece of release info
+    cut = len(toks)
+    for i, t in enumerate(toks):
+        if MOVIE_JUNK.match(t.strip("()-[]")) and i > 0:
+            cut = i
+            break
+    head = toks[:cut]
+    year = ""
+    for i in range(len(head) - 1, 0, -1):               # the last year before the release info
+        m = YEAR.match(head[i])
+        if m and 1900 <= int(m.group(1)) <= time.localtime().tm_year + 1:
+            year = m.group(1)
+            head = head[:i]
+            break
+    title = " ".join(head).strip(" -–—:")
+    title = re.sub(r"\s*-\s*$", "", title)
+    if title and title == title.lower():
+        title = " ".join(w[:1].upper() + w[1:] for w in title.split())
+    return {"title": title, "year": year, "quality": quality}
+
+
+def movie_name(c: dict) -> str:
+    """'Title_Year_Quality.ext' - the year comes from the name, else the file's date tag;
+    the quality from the name, else the picture size."""
+    ext = os.path.splitext(c["name"])[1].lower()
+    p = parse_movie_name(c["name"])
+    title = re.sub(r'[/:\\\x00-\x1f]', "-", p["title"] or clip_title(c))
+    year = p["year"]
+    if not year:
+        m = re.match(r"((?:19|20)\d{2})", str((c.get("tags") or {}).get("date") or ""))
+        year = m.group(1) if m else ""
+    q = p["quality"]
+    if not q and c.get("has_video"):
+        q = {"4K": "2160", "2K": "1440", "8K": "4320"}.get(quality_label(c.get("width", 0), c.get("height", 0)),
+                                                           quality_label(c.get("width", 0), c.get("height", 0)).rstrip("p"))
+    return "_".join(x for x in (title, year, q) if x) + ext
+
+
+def plan_movie_rename(clips: list[dict]) -> list[tuple[str, str]]:
+    plan, taken = [], set()
+    for c in clips:
+        folder = os.path.dirname(c["path"])
+        new = movie_name(c)
+        stem, ext = os.path.splitext(new)
+        to, k = os.path.join(folder, new), 2
+        while (to in taken or os.path.exists(to)) and os.path.abspath(to) != os.path.abspath(c["path"]):
+            to = os.path.join(folder, f"{stem} ({k}){ext}")
+            k += 1
+        if os.path.abspath(to) != os.path.abspath(c["path"]):
+            taken.add(to)
+            plan.append((c["path"], to))
+    return plan
+
+
 def find_helper(ffmpeg: str | None) -> str | None:
     here = [os.path.dirname(ffmpeg)] if ffmpeg else []
     if getattr(sys, "_MEIPASS", None):
@@ -1381,6 +1458,8 @@ class SortTab:
         self.stop_btn = ttk.Button(prog, text="Stop", command=self.stop, state="disabled")
         self.stop_btn.pack(side="left", padx=(4, 4))
         if not self.open_in_clips:
+            self.movie_btn = ttk.Button(prog, text="▶  Update movies", style="Go.TButton", command=self.update_movies)
+            self.movie_btn.pack(side="left", padx=(0, 4))
             ttk.Button(prog, text="↶ Undo last rename", command=self._undo).pack(side="left", padx=(0, 8))
         self.look_var = tk.BooleanVar(value=self.load_setting("sort_look_inside", True))
         ttk.Checkbutton(prog, text="Look inside", variable=self.look_var,
@@ -2324,6 +2403,31 @@ class SortTab:
         else:
             self.start(then=self._rename_details)
 
+    def update_movies(self):
+        """Read the chosen movies, then offer to rename them Title_Year_Quality."""
+        if self.busy:
+            self._then = self._rename_movies
+            self.status_var.set("Still reading the files - the movie rename preview opens when that's done.")
+            return
+        if self.items and not any(c.get("pending") for c in self.items.values()):
+            self._rename_movies()
+        else:
+            self.start(then=self._rename_movies)
+
+    def _rename_movies(self):
+        clips = [c for c in (self._selected() or self._shown()) if not c.get("pending")]
+        if not clips:
+            return
+        plan = plan_movie_rename(clips)
+        if not plan:
+            messagebox.showinfo("Update movies", "Those movies already have those names.")
+            return
+        self._confirm_plan(f"Rename {len(plan)} movie{'s' if len(plan) != 1 else ''}", plan, None,
+                           "the same folders",
+                           note="Title, year and quality (e.g. Shang-Chi And The Legend Of The Ten Rings_2021_1080). "
+                                "Release info like BluRay, x264, AAC5.1 and [YTS.MX] is dropped.  "
+                                "They stay in the same folder.", ok_text="Rename")
+
     def _rename_details(self):
         """Rename the selected clips Title_Quality_Length, in their own folders."""
         if not self._need_items(self._rename_details):
@@ -2847,6 +2951,17 @@ def selftest(ffmpeg: str) -> int:
                path="/x/BBW/%20-%20%20Horny%20Mature%20Needs%20Sex%20_1080p_18m.mp4")
     checks["web-encoded names"] = details_name(enc) == "Horny Mature Needs Sex_1080p_18m.mp4" and \
         enc["source"].get("video_id") == "uclnA476bTv" and details_name(bad) == "Horny Mature Needs Sex_1080p_18m.mp4"
+    mv = [("Shang-Chi.And.The.Legend.Of.The.Ten.Rings.2021.1080p.BluRay.x264.AAC5.1-[YTS.MX].mkv",
+           "Shang-Chi And The Legend Of The Ten Rings_2021_1080.mkv"),
+          ("Unholy Night (2026) [1080p] [WEBRip] [5.1] [YTS.GG - YTS.BZ].mp4", "Unholy Night_2026_1080.mp4"),
+          ("Darkman 1990 Remastered 1080p BluRay HEVC x265 5.1 BONE.mkv", "Darkman_1990_1080.mkv"),
+          ("Blade.Runner.2049.2017.2160p.UHD.BluRay.x265.mkv", "Blade Runner 2049_2017_2160.mkv"),
+          ("2001.A.Space.Odyssey.1968.720p.BrRip.x264.mp4", "2001 A Space Odyssey_1968_720.mp4"),
+          ("Shang-Chi And The Legend Of The Ten Rings_2021_1080.mkv", "Shang-Chi And The Legend Of The Ten Rings_2021_1080.mkv")]
+    got = [movie_name({"name": a, "path": "/m/" + a}) for a, _ in mv]
+    checks["movie names"] = got == [b for _, b in mv]
+    if not checks["movie names"]:
+        print("   movie names got:", got)
     checks["file name isn't a title"] = scene_name({"name": "different.mp4", "tags": {"title": "different.mp4"}},
                                                     "Jane Doe") == "Different"
     checks["reads performers from metadata"] = meta_performers({"tags": {
