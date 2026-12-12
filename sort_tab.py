@@ -1143,7 +1143,7 @@ class SortTab:
         ttk.Radiobutton(srt, text="Selected only", variable=self.which_var, value="sel").grid(row=0, column=5)
         ttk.Label(srt, text="Put them in:").grid(row=1, column=0, sticky="w", padx=(8, 2), pady=4)
         self.dest_var = tk.StringVar(value=self.load_setting("sort_dest", ""))
-        ttk.Entry(srt, textvariable=self.dest_var, width=40).grid(row=1, column=1, columnspan=3, sticky="ew")
+        ttk.Entry(srt, textvariable=self.dest_var, width=26).grid(row=1, column=1, columnspan=3, sticky="ew")
         dbf = ttk.Frame(srt)
         dbf.grid(row=1, column=4, padx=(8, 2))
         ttk.Button(dbf, text="Choose…", command=self._choose_dest).pack(side="left")
