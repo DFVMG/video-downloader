@@ -30,7 +30,7 @@ import tempfile
 import threading
 import time
 from array import array
-from urllib.parse import urlparse
+from urllib.parse import parse_qs, unquote, urlparse
 
 try:
     import tkinter as tk
@@ -230,9 +230,19 @@ DL_NAME = re.compile(r"^(?P<site>[A-Za-z0-9.-]+\.(?:com|net|org|xxx|tv))\s*-\s*\
                      r"(?P<title>.*?)\s*(?:\((?P<q>\d{3,4})p?\))?$", re.IGNORECASE)
 
 
+def decode_name(name: str) -> str:
+    """Browsers sometimes save names web-encoded ('Some%20Title') - turn that back into text."""
+    if re.search(r"%[0-9A-Fa-f]{2}", name or ""):
+        try:
+            name = unquote(name)
+        except Exception:  # noqa: BLE001
+            pass
+    return re.sub(r"\s{2,}", " ", name or "").strip()
+
+
 def parse_download_name(name: str) -> dict:
     """'EPORNER.COM - [0qMwh76Nj5p] Some Title (720).mp4' -> site, id, title, quality."""
-    m = DL_NAME.match(os.path.splitext(name)[0])
+    m = DL_NAME.match(os.path.splitext(decode_name(name))[0])
     if not m:
         return {}
     site = m.group("site").lower()
@@ -263,6 +273,18 @@ def find_source(path: str, tags: dict, sources: dict | None = None) -> dict:
             return {"url": u, "site": site_from_url(u), "uploader": tags.get("artist", ""),
                     "title": tags.get("title", ""), "uploaded": "", "how": "link saved in the file"}
     dn = parse_download_name(name)
+    if not dn:
+        for u in _where_froms(path):
+            try:
+                q = parse_qs(urlparse(u).query)
+            except Exception:  # noqa: BLE001
+                q = {}
+            for v in q.get("dload", []) + q.get("filename", []):
+                dn = parse_download_name(v)
+                if dn:
+                    break
+            if dn:
+                break
     if dn:
         return {"url": "", "site": dn["site"], "uploader": "", "title": dn["title"], "uploaded": "",
                 "how": "from the site's download name", "video_id": dn["id"]}
@@ -824,6 +846,7 @@ def _next_number(folder: str, name: str) -> int:
 
 def _deslug(t: str) -> str:
     """'jane-doe_pool.party-1080p-a8f3c9' -> 'jane doe pool party 1080p'"""
+    t = decode_name(t)
     ext = os.path.splitext(t)[1].lower()
     if ext in clips_tab.VIDEO_EXT or ext in clips_tab.AUDIO_EXT:
         t = t[: -len(ext)]
@@ -1146,9 +1169,9 @@ DETAIL_SUFFIX = re.compile(r"(?:_(?:\d{3,4}p|2K|4K|8K))?(?:_(?:\d+h)?\d{1,4}m(?:
 def clip_title(c: dict) -> str:
     """The clip's title: what the site called it, else its own title tag, else a cleaned-up file name."""
     src = c.get("source") or {}
-    stem = os.path.splitext(c.get("name", ""))[0]
+    stem = decode_name(os.path.splitext(c.get("name", ""))[0])
     for raw in (src.get("title", ""), (c.get("tags") or {}).get("title", ""), stem):
-        raw = (raw or "").strip()
+        raw = decode_name(raw) if raw is not stem else stem
         if not raw or raw.lower() in (c.get("name", "").lower(), stem.lower()) and raw is not stem:
             continue
         t = DETAIL_SUFFIX.sub("", raw) if raw is stem else raw          # don't stack _720p_28m24s twice
@@ -1356,7 +1379,9 @@ class SortTab:
         self.go_btn = ttk.Button(prog, text="▶  Update clips", style="Go.TButton", command=self.update_clips)
         self.go_btn.pack(side="left")
         self.stop_btn = ttk.Button(prog, text="Stop", command=self.stop, state="disabled")
-        self.stop_btn.pack(side="left", padx=(4, 8))
+        self.stop_btn.pack(side="left", padx=(4, 4))
+        if not self.open_in_clips:
+            ttk.Button(prog, text="↶ Undo last rename", command=self._undo).pack(side="left", padx=(0, 8))
         self.look_var = tk.BooleanVar(value=self.load_setting("sort_look_inside", True))
         ttk.Checkbutton(prog, text="Look inside", variable=self.look_var,
                         command=lambda: self.save_setting("sort_look_inside", self.look_var.get())
@@ -2704,15 +2729,16 @@ class SortTab:
             messagebox.showinfo("Undo last sort", "There's no sort to undo.")
             return
         n = len(data["moves"])
-        what = "delete the copies it made" if data.get("copy") else "put the clips back where they were"
-        if not messagebox.askyesno("Undo last sort", f"Undo the last sort of {n} clip{'s' if n != 1 else ''}?"
-                                                     f"\n\nThis will {what}."):
+        what = "delete the copies it made" if data.get("copy") else "give the clips back their old names and places"
+        if not messagebox.askyesno("Undo", f"Undo the last change to {n} clip{'s' if n != 1 else ''}?"
+                                           f"\n\nThis will {what}."):
             return
         done, failed = undo_last_sort()
         if failed:
             messagebox.showerror("Undo last sort", "Some couldn't be undone:\n" + "\n".join(failed[:10]))
-        self.status_var.set(f"Undid the sort for {done} clip{'s' if done != 1 else ''}. "
-                            "Click Update clips to refresh the list.")
+        if not self.open_in_clips and done:
+            self.start()                       # reload the clips with their old names
+        self.status_var.set(f"Put back the old names for {done} clip{'s' if done != 1 else ''}.")
         if self.on_sorted:
             self.on_sorted()
 
@@ -2812,6 +2838,14 @@ def selftest(ffmpeg: str) -> int:
     checks["rename from details"] = details_name(dc) == "Baby Cakes Bounces On A Big Ball_720p_28m.mp4" \
         and details_name(again2) == details_name(dc) and quality_label(2560, 1440) == "2K" \
         and quality_label(3840, 2160) == "4K" and length_label(3912) == "65m" and length_label(20) == "1m"
+    enc = {"name": "EPORNER.COM%20-%20[uclnA476bTv]%20Horny%20Mature%20Needs%20Sex%20(1080).mp4",
+           "path": "/x/BBW/EPORNER.COM%20-%20[uclnA476bTv]%20Horny%20Mature%20Needs%20Sex%20(1080).mp4",
+           "width": 1920, "height": 1080, "duration": 1113, "has_video": True}
+    enc["source"] = find_source(enc["path"], {}, {})
+    bad = dict(enc, name="%20-%20%20Horny%20Mature%20Needs%20Sex%20_1080p_18m.mp4", source={},
+               path="/x/BBW/%20-%20%20Horny%20Mature%20Needs%20Sex%20_1080p_18m.mp4")
+    checks["web-encoded names"] = details_name(enc) == "Horny Mature Needs Sex_1080p_18m.mp4" and \
+        enc["source"].get("video_id") == "uclnA476bTv" and details_name(bad) == "Horny Mature Needs Sex_1080p_18m.mp4"
     checks["file name isn't a title"] = scene_name({"name": "different.mp4", "tags": {"title": "different.mp4"}},
                                                     "Jane Doe") == "Different"
     checks["reads performers from metadata"] = meta_performers({"tags": {
