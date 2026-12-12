@@ -1359,27 +1359,33 @@ class SortTab:
         self.empty.place(relx=0.5, rely=0.4, anchor="center")
         self._then = None
 
+        compact = not self.open_in_clips            # standalone app: info panel only, no picture
         self.preview = tk.Label(right, background="#1c1c1e", borderwidth=0)
-        self.preview.pack(anchor="nw", padx=(10, 0))
-        if Image:
-            self.images["preview"] = ImageTk.PhotoImage(clips_tab.placeholder(PREVIEW, False))
-            self.preview.config(image=self.images["preview"])
-        bb = ttk.Frame(right)
-        bb.pack(fill="x", padx=(10, 0), pady=4)
-        for n, (txt, cmd) in enumerate((("Watch in Clips", self._open_clips), ("Show in Finder", self._reveal),
-                                        ("Open link", self._open_link), ("Folder in Clips", self._folder_in_clips))):
-            ttk.Button(bb, text=txt, command=cmd).grid(row=n // 2, column=n % 2, sticky="ew", padx=1, pady=1)
-        bb.columnconfigure(0, weight=1)
-        bb.columnconfigure(1, weight=1)
+        if not compact:
+            self.preview.pack(anchor="nw", padx=(10, 0))
+            if Image:
+                self.images["preview"] = ImageTk.PhotoImage(clips_tab.placeholder(PREVIEW, False))
+                self.preview.config(image=self.images["preview"])
+            bb = ttk.Frame(right)
+            bb.pack(fill="x", padx=(10, 0), pady=4)
+            btns = (("Watch in Clips", self._open_clips), ("Show in Finder", self._reveal),
+                    ("Open link", self._open_link), ("Folder in Clips", self._folder_in_clips))
+            for n, (txt, cmd) in enumerate(btns):
+                ttk.Button(bb, text=txt, command=cmd).grid(row=n // 2, column=n % 2, sticky="ew", padx=1, pady=1)
+            bb.columnconfigure(0, weight=1)
+            bb.columnconfigure(1, weight=1)
+        if compact:                                  # packed first so the tall panel can't push it away
+            ttk.Button(right, text="Show in Finder", command=self._reveal).pack(side="bottom", fill="x",
+                                                                                padx=(10, 0), pady=(6, 0))
         tf = ttk.Frame(right)
         tf.pack(fill="both", expand=True, padx=(10, 0))
-        self.info = tk.Text(tf, wrap="word", height=12, width=34, borderwidth=0, highlightthickness=0,
-                            font=("TkDefaultFont", 12), padx=6, pady=6)
+        self.info = tk.Text(tf, wrap="word", height=30 if compact else 12, width=34, borderwidth=0,
+                            highlightthickness=0, font=("TkDefaultFont", 12), padx=8, pady=8)
         isb = ttk.Scrollbar(tf, command=self.info.yview)
         self.info.configure(yscrollcommand=isb.set)
         self.info.pack(side="left", fill="both", expand=True)
         isb.pack(side="right", fill="y")
-        self._set_info("Choose a folder and click Identify clips.\n\nThe app reads each clip's details, "
+        self._set_info("Click Choose clips… or Whole folder… to start.\n\nThe app reads each clip's details, "
                        "works out where it came from, looks at a few frames and listens to the sound to "
                        "tag what's in it, and finds duplicates. Then sort them into folders below.\n\n"
                        "Everything happens on this Mac - nothing is uploaded.")
@@ -1798,11 +1804,16 @@ class SortTab:
     def _show(self):
         sel = self._selected()
         if not sel:
+            if self.items:
+                self._set_info("No clips selected.\n\nClick a thumbnail to see everything known about it "
+                               "(⌘-click or Shift-click to pick several), or click Select all.")
             return
         c = sel[0]
         n = len(sel)
         head = f"{n} clips selected - showing the first.\n\n" if n > 1 else ""
         self._set_info(head + (f"{c['name']}\n\nIdentifying…" if c.get("pending") else describe(c)))
+        if not self.open_in_clips:
+            return
         if Image and self.ffmpeg and c.get("has_video"):
             def load():
                 t = clips_tab.make_thumbnail(self.ffmpeg, c["path"], c["mtime"], c.get("duration", 0))
@@ -1989,6 +2000,14 @@ class SortTab:
         sel = self._selected()
         if sel and self.open_in_clips:
             self.open_in_clips(sel[0]["path"])
+        elif sel:
+            subprocess.Popen(["open", sel[0]["path"]])        # the Mac's own player
+
+    def _open_folder(self):
+        sel = self._selected()
+        folder = os.path.dirname(sel[0]["path"]) if sel else self.folder_var.get()
+        if os.path.isdir(folder):
+            subprocess.Popen(["open", folder])
 
     def _folder_in_clips(self):
         sel = self._selected()
