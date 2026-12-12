@@ -738,6 +738,16 @@ def _next_number(folder: str, name: str) -> int:
     return hi + 1
 
 
+def _deslug(t: str) -> str:
+    """'jane-doe_pool.party-1080p-a8f3c9' -> 'jane doe pool party 1080p'"""
+    t = re.sub(r"(?i)\b(?:www\.)?[a-z0-9-]+\.(?:com|net|org|xxx|tv)\b", " ", t)      # site.com
+    t = t.replace("_", " ")
+    if " " not in t.strip() and re.search(r"[-.]", t):
+        t = re.sub(r"[-.]+", " ", t)
+    t = re.sub(r"(?i)\s[-_]?(?:[0-9a-f]{6,}|\d{5,})\s*$", "", " " + t).strip()   # trailing ids
+    return re.sub(r"\s{2,}", " ", t).strip()
+
+
 SITE_JUNK = re.compile(
     r"\s*[-|–—:]\s*(?:xhamster|spankbang|eporner|pornhub|xvideos|xnxx|redtube|youporn|tube8|"
     r"porntrex|hqporner|txxx|beeg|motherless|youtube|vimeo|free porn.*|porn videos?.*|hd porn.*)\b.*$",
@@ -746,23 +756,28 @@ NOT_A_TITLE = re.compile(r"^(?:img|mov|vid|dsc|pxl|clip|video|untitled|download|
                          r"^[0-9a-f_\-\s]{6,}$|^\d+$", re.IGNORECASE)
 
 
-def scene_name(c: dict, model: str) -> str:
+def scene_name(c: dict, model: str, others=()) -> str:
     """The scene's title, from what the site said or the file's tags or name - with the
     model's name, site names and video junk taken off. '' if there's nothing useful."""
     src = c.get("source") or {}
     tags = c.get("tags") or {}
     stem = os.path.splitext(c.get("name", ""))[0]
     for raw in (src.get("title", ""), tags.get("title", ""), stem):
-        t = re.sub(r"[_]+", " ", raw or "").strip()
+        t = _deslug(raw or "")
         t = re.sub(r"\s*[\(\[](?:\d{3,4}p|hd|4k|uhd|full ?hd|\d+fps)[\)\]]", "", t, flags=re.IGNORECASE)
         t = SITE_JUNK.sub("", t)
         t = re.sub(r"(?i)\b(?:\d{3,4}p|uhd|full ?hd|hd|4k|\d+fps|x264|h264|hevc|web-?dl)\b", " ", t)
-        if model:
-            parts = [re.escape(w) for w in model.split()]
+        for who in [model, *others]:
+            if not who:
+                continue
+            parts = [re.escape(w) for w in who.split()]
             pat = r"[\s._-]*".join(parts)
             t = re.sub(r"(?i)\b" + pat + r"\b", " ", t)
             t = re.sub(r"(?i)\b" + "".join(parts) + r"\b", " ", t)
-        t = re.sub(r"(?i)^\s*(?:in|with|and|&|-|–|—|:|\|)\s+", "", t.strip())
+        for _ in range(3):
+            t = re.sub(r"(?i)^\s*(?:in|with|and|&|feat\.?|ft\.?|starring|-|–|—|:|\||,)(?=\s|$)\s*", "",
+                       t.strip())
+            t = re.sub(r"(?i)\s+(?:with|and|&|feat\.?|ft\.?|,|-)\s*$", "", t.strip())
         t = re.sub(r"\s{2,}", " ", t).strip(" -–—:|.,_")
         t = re.sub(r"(?i)[\s(]*\b(19|20)\d{2}\)?$", "", t).strip(" -–—:|.,_(")   # year goes at the end anyway
         if re.fullmatch(r"(?i)" + re.escape(safe_folder_name(model)) + r"[ _]\d+(?: \((?:19|20)\d{2}\))?", raw or ""):
@@ -789,7 +804,8 @@ def year_made(c: dict) -> str:
     return ""
 
 
-def plan_naming(clips: list[dict], parent: str, name: str, scenes: bool = True) -> list[tuple[str, str]]:
+def plan_naming(clips: list[dict], parent: str, name: str, scenes: bool = True,
+                others=()) -> list[tuple[str, str]]:
     """Move clips into parent/<name>/ named 'Name - Scene (Year).ext'. A clip with no
     scene name becomes 'Name_01 (Year).ext', numbered on from any already there.
     With scenes=False every clip is Name_01, Name_02 ..."""
@@ -801,7 +817,7 @@ def plan_naming(clips: list[dict], parent: str, name: str, scenes: bool = True) 
     bad = r'[/:\\\x00-\x1f]'
     for c in sorted(clips, key=lambda c: (c.get("mtime", 0), c["name"])):
         ext = os.path.splitext(c["name"])[1].lower()
-        scene = re.sub(bad, "-", scene_name(c, name)) if scenes else ""
+        scene = re.sub(bad, "-", scene_name(c, name, others)) if scenes else ""
         year = year_made(c) if scenes else ""
         y = f" ({year})" if year else ""
         if scene:
@@ -825,6 +841,87 @@ def plan_naming(clips: list[dict], parent: str, name: str, scenes: bool = True) 
 
 def _norm(t: str) -> str:
     return " " + re.sub(r"[^0-9a-z]+", " ", t.lower()).strip() + " "
+
+
+NAME_STOP = set("""a an the and or of in on at to for with from by is are was be this that my your our
+his her their its me you we they she he it new hot sexy best full video videos clip clips scene part
+official hd uhd full 4k 1080p 720p 480p free porn xxx amateur teen milf big small little first time
+pov hd sex fuck fucks fucked fucking gets got get girl girls guy guys wife husband step mom dad sister
+brother friend friends hard rough solo lesbian anal oral blowjob cumshot creampie compilation homemade
+real public outdoor shower bed bedroom kitchen hotel room office car pool beach night day morning
+episode vol volume season ep trailer preview exclusive premium uncut extended edition version remastered
+live music audio lyrics lyric feat ft vs vevo topic channel and""".split())
+
+
+def _words(t: str) -> list[str]:
+    return re.findall(r"[A-Za-z][A-Za-z'.]*[A-Za-z]|[A-Za-z]", t)
+
+
+def suggest_names(clips: list[dict], limit: int = 60) -> list[tuple[str, int]]:
+    """Likely performer names written in the clips' titles, file names and uploaders, with
+    how many clips each appears in. Text only - nobody is identified from a picture."""
+    counts: dict[str, set] = {}
+    shown: dict[str, str] = {}
+    strong: set = set()                 # written like a name (capitalised, or the uploader)
+
+    def add(name, idx, sure=False):
+        name = re.sub(r"\s+", " ", name).strip(" .'-")
+        ws = name.split()
+        if not 1 <= len(ws) <= 3 or any(w.lower() in NAME_STOP for w in ws) or len(name) < 4:
+            return
+        if any(len(w) < 2 for w in ws) or any(ch.isdigit() for ch in name):
+            return
+        key = name.lower()
+        counts.setdefault(key, set()).add(idx)
+        if sure:
+            strong.add(key)
+        if key not in shown or (name[0].isupper() and not shown[key][0].isupper()):
+            shown[key] = " ".join(w[:1].upper() + w[1:] for w in ws) if name == name.lower() else name
+    for i, c in enumerate(clips):
+        src = c.get("source") or {}
+        texts = [src.get("title", ""), str((c.get("tags") or {}).get("title", "")),
+                 _deslug(os.path.splitext(c.get("name", ""))[0])]
+        up = (src.get("uploader") or "").strip()
+        if up and len(up.split()) <= 3:
+            add(up, i, sure=True)
+        for t in texts:
+            if not t:
+                continue
+            t = SITE_JUNK.sub("", t)
+            # "Jane Doe - Scene", "Jane Doe & Ann Lee", "... with Jane Doe", "... starring Jane Doe"
+            for part in re.split(r"\s+(?:-|–|—|\||:|&|and|x|with|feat\.?|ft\.?|starring|vs\.?)\s+|,\s*", t,
+                                 flags=re.IGNORECASE):
+                ws = _words(part)
+                caps = [w for w in ws if w[:1].isupper()]
+                # runs of 2-3 capitalised words in a mixed-case title
+                run = []
+                for w in ws + ["#"]:
+                    if w[:1].isupper() and w.lower() not in NAME_STOP and not w.isupper():
+                        run.append(w)
+                        continue
+                    if 2 <= len(run) <= 3:
+                        add(" ".join(run), i, sure=True)
+                    run = []
+                if not caps and 2 <= len(ws) <= 3:        # an all-lowercase "jane doe" chunk
+                    add(" ".join(ws), i)
+            # all-lowercase file names: every 2-word pair (kept only if it repeats across clips)
+            if t == t.lower():
+                ws = [w for w in _words(t)]
+                for a, b in zip(ws, ws[1:]):
+                    add(f"{a} {b}", i)
+    out = []
+    for key, idxs in counts.items():
+        n = len(idxs)
+        if n >= 2 or key in strong:
+            out.append((shown[key], n))
+    # drop a 2-word name that only ever appears inside a longer one
+    out.sort(key=lambda kv: (-kv[1], kv[0]))
+    keep = []
+    for name, n in out:
+        if any(name.lower() in other.lower() and other != name and m >= n for other, m in keep):
+            continue
+        keep.append((name, n))
+    return keep[:limit]
 
 
 def match_names(clips: list[dict], names: list[str]) -> tuple[dict, list[dict]]:
@@ -1925,15 +2022,47 @@ class SortTab:
             return
         win = tk.Toplevel(self.parent)
         win.title("Find names in titles")
-        win.geometry("760x520")
-        ttk.Label(win, text="Names to look for (one per line, or separated by commas):",
+        win.geometry("820x680")
+        ttk.Label(win, text="Find performer names in titles",
                   font=("TkDefaultFont", 13, "bold")).pack(anchor="w", padx=10, pady=(10, 2))
         ttk.Label(win, text="Matched against each clip's file name, its original title and the uploader "
                             "the site gave. Nothing is moved until you click Move.",
                   foreground="#666").pack(anchor="w", padx=10)
-        box = tk.Text(win, height=5, wrap="word")
-        box.pack(fill="x", padx=10, pady=6)
+        sug = ttk.Frame(win)
+        sug.pack(fill="x", padx=10, pady=(6, 0))
+        found = suggest_names(clips)
+        ttk.Label(sug, text=f"Names found in the titles ({len(found)}) - select the real ones, then Add:"
+                  ).pack(anchor="w")
+        lb_frame = ttk.Frame(sug)
+        lb_frame.pack(fill="x")
+        lb = tk.Listbox(lb_frame, selectmode="extended", height=6, exportselection=False)
+        lsb = ttk.Scrollbar(lb_frame, command=lb.yview)
+        lb.configure(yscrollcommand=lsb.set)
+        lb.pack(side="left", fill="x", expand=True)
+        lsb.pack(side="left", fill="y")
+        for name, n in found:
+            lb.insert("end", f"{name}   ({n} clip{'s' if n != 1 else ''})")
+        for i, (name, n) in enumerate(found):
+            if n >= 2:
+                lb.selection_set(i)
+
+        def add_selected():
+            have = {x.strip().lower() for x in re.split(r"[\n,;]+", box.get("1.0", "end")) if x.strip()}
+            new = [found[i][0] for i in lb.curselection() if found[i][0].lower() not in have]
+            if new:
+                cur = box.get("1.0", "end").strip()
+                box.delete("1.0", "end")
+                box.insert("1.0", "\n".join(([cur] if cur else []) + new))
+        ttk.Button(sug, text="Add selected names ↓", command=add_selected).pack(anchor="w", pady=(4, 0))
+        if not found:
+            ttk.Label(sug, text="No names are written in these clips' titles or file names - type them below.",
+                      foreground="#a33").pack(anchor="w")
+        ttk.Label(win, text="Names to use:").pack(anchor="w", padx=10, pady=(6, 0))
+        box = tk.Text(win, height=4, wrap="word")
+        box.pack(fill="x", padx=10, pady=(0, 6))
         box.insert("1.0", "\n".join(self.load_setting("sort_names", []) or []))
+        if not box.get("1.0", "end").strip() and found:
+            add_selected()
         tv = ttk.Treeview(win, show="tree")
         tv.pack(fill="both", expand=True, padx=10)
         bar = ttk.Frame(win)
@@ -1963,7 +2092,7 @@ class SortTab:
                 if not matches[n]:
                     tv.insert("", "end", text=f"{n}   (no clips found)")
                     continue
-                p = plan_naming(matches[n], parent, n)
+                p = plan_naming(matches[n], parent, n, others=[x for x in ns if x != n])
                 plan += p
                 node = tv.insert("", "end", text=f"📁 {safe_folder_name(n)}   ({len(p)})", open=True)
                 for src, dst in p:
@@ -2234,6 +2363,11 @@ def selftest(ffmpeg: str) -> int:
     m, left = match_names([dict(ia, name="Jane_Doe scene 2.mp4"), dict(ib, name="janedoe-xyz.mp4"),
                            dict(ic, name="other.mp4")], ["Jane Doe", "Sam"])
     checks["name matching"] = len(m["Jane Doe"]) == 2 and not m["Sam"] and len(left) == 1
+    sn = suggest_names([{"name": "jane-doe-pool-party-1080p.mp4"}, {"name": "Jane Doe & Ann Lee - Hotel Fun.mp4"},
+                        {"name": "x.mp4", "source": {"title": "Ann Lee in Office Break - xHamster"}},
+                        {"name": "Mia Rose Solo Scene.mp4"}])
+    checks["finds names in titles"] = [n for n, _ in sn][:3] == ["Ann Lee", "Jane Doe", "Mia Rose"] and \
+        scene_name({"name": "Jane Doe & Ann Lee - Hotel Fun.mp4"}, "Jane Doe", ["Ann Lee"]) == "Hotel Fun"
     longer = dict(ib, width=ia["width"], height=ia["height"], duration=ia["duration"] + 5)
     checks["keeps longest when same quality"] = quality_score(longer) > quality_score(ia)
     if helper:
