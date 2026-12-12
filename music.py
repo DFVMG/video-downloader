@@ -42,13 +42,23 @@ def _ctx():
         return ssl.create_default_context()
 
 
-def _get(url: str, timeout=20) -> dict | None:
-    try:
-        req = urllib.request.Request(url, headers={"User-Agent": UA, "Accept": "application/json"})
-        with urllib.request.urlopen(req, timeout=timeout, context=_ctx()) as r:
-            return json.loads(r.read().decode("utf-8", "replace"))
-    except Exception:  # noqa: BLE001
-        return None
+LAST_ERROR = [""]
+
+
+def _get(url: str, timeout=20, tries=3) -> dict | None:
+    for n in range(tries):
+        try:
+            req = urllib.request.Request(url, headers={"User-Agent": UA, "Accept": "application/json"})
+            with urllib.request.urlopen(req, timeout=timeout, context=_ctx()) as r:
+                LAST_ERROR[0] = ""
+                return json.loads(r.read().decode("utf-8", "replace"))
+        except Exception as e:  # noqa: BLE001
+            LAST_ERROR[0] = str(e)[:200]
+            if "503" in LAST_ERROR[0] or "timed out" in LAST_ERROR[0]:
+                time.sleep(2 + 2 * n)          # MusicBrainz is busy - wait and try again
+                continue
+            return None
+    return None
 
 
 def clean_title(t: str) -> str:
@@ -122,8 +132,11 @@ def musicbrainz(artist: str, title: str) -> dict | None:
         return None
     q = f"recording:{_q(title)}" + (f" AND artist:{_q(artist)}" if artist else "")
     _mb_wait()
-    data = _get("https://musicbrainz.org/ws/2/recording/?fmt=json&limit=25&query=" + urllib.parse.quote(q))
+    data = _get("https://musicbrainz.org/ws/2/recording/?fmt=json&limit=100&query=" + urllib.parse.quote(q))
     recs = (data or {}).get("recordings") or []
+    if os.environ.get("MUSIC_DEBUG"):
+        print(f"   MusicBrainz: {len(recs)} results, error: {LAST_ERROR[0] or 'none'}; "
+              f"top: {[(r.get('score'), r.get('title')) for r in recs[:3]]}")
     best = None
     for r in recs:
         score = int(r.get("score") or 0)
@@ -136,7 +149,7 @@ def musicbrainz(artist: str, title: str) -> dict | None:
                  [str(rel.get("date") or "")[:4] for rel in r.get("releases") or []] if re.fullmatch(r"\d{4}", x)]
         year = min(years) if years else ""
         cand = {"artist": name or artist, "title": r.get("title") or title, "year": year, "score": score}
-        if best is None or (year and (not best["year"] or year < best["year"]) and score >= best["score"] - 5):
+        if best is None or (year and (not best["year"] or year < best["year"]) and score >= 90):
             best = cand
     return best
 
@@ -250,6 +263,7 @@ def selftest() -> int:
         and music_name({"artist": "AC/DC", "title": "Back in Black", "year": "1980"}, ".mp3") == \
         "AC-DC - Back in Black (1980).mp3"
     print(f"music names: {'OK' if ok else 'FAILED'}")
+    os.environ["MUSIC_DEBUG"] = "1"
     mb = musicbrainz("Nirvana", "Smells Like Teen Spirit")
     print(f"music lookup (MusicBrainz, needs internet): {mb}")
     return 0 if ok else 1
