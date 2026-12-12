@@ -941,6 +941,40 @@ def suggest_names(clips: list[dict], limit: int = 60) -> list[tuple[str, int]]:
     return keep[:limit]
 
 
+GENERIC_FOLDERS = re.compile(
+    r"(?i)^(?:sorted|other|unknown.*|audio only|no .*|has .*|silent|music|speech|landscape|portrait.*|square|"
+    r"\d{4}(?:-\d{2}.*)?|\d+p|4k|8k|low .*|under .*|over .*|\d+ - \d+ .*|duplicates.*|not looked at|"
+    r"[a-z0-9]{2,5}|new folder|untitled folder|downloads|movies|videos|clips|music & concerts|"
+    r"people|animals & pets|vehicles|games|screen & text|sports & fitness|food & cooking|"
+    r"nature & outdoors|city & buildings|group \(2\+\)|1 person)$")
+
+
+def learn_known_performers(folders) -> list[str]:
+    """Performer names you've already sorted: folder names that hold Name_... files, and
+    the Name part of files named Name_Scene_Date or Name_01."""
+    seen: dict[str, str] = {}
+    for top in folders:
+        if not top or not os.path.isdir(top):
+            continue
+        for root, dirs, files in os.walk(top):
+            dirs[:] = [d for d in dirs if not d.startswith(".")]
+            if root.count(os.sep) - top.count(os.sep) > 3:
+                dirs[:] = []
+            folder = os.path.basename(root)
+            media = [f for f in files if os.path.splitext(f)[1].lower() in clips_tab.VIDEO_EXT | clips_tab.AUDIO_EXT]
+            prefixes = {}
+            for f in media:
+                m = re.match(r"^([^_]{3,40})_", f)
+                if m:
+                    prefixes[m.group(1).strip()] = prefixes.get(m.group(1).strip(), 0) + 1
+            for name, n in prefixes.items():
+                if not GENERIC_FOLDERS.match(name) and len(name.split()) <= 4 and not re.search(r"\d", name):
+                    seen.setdefault(name.lower(), name)
+            if media and folder.lower() in {k.lower() for k in prefixes}:
+                seen.setdefault(folder.lower(), folder)
+    return sorted(seen.values(), key=str.lower)
+
+
 def match_names(clips: list[dict], names: list[str]) -> tuple[dict, list[dict]]:
     """{name: [clips]} for clips whose file name, original title or uploader contains the
     name (as whole words; 'Anna Bell' also matches 'anna_bell' and 'AnnaBell'). A clip that
@@ -1992,6 +2026,8 @@ class SortTab:
         parent = self.dest_var.get().strip() or os.path.join(self.folder_var.get(), "Sorted")
         self.dest_var.set(parent)
         self.save_setting("sort_dest", parent)
+        self.save_setting("known_performers", sorted(set(self.load_setting("known_performers", []) or [])
+                                                     | {name}, key=str.lower))
         plan = plan_naming(clips, parent, name)
         if not plan:
             messagebox.showinfo("Name clips", "Those clips already have those names.")
@@ -2048,9 +2084,17 @@ class SortTab:
                   foreground="#666").pack(anchor="w", padx=10)
         sug = ttk.Frame(win)
         sug.pack(fill="x", padx=10, pady=(6, 0))
-        found = suggest_names(clips)
-        ttk.Label(sug, text=f"Names found in the titles ({len(found)}) - select the real ones, then Add:"
-                  ).pack(anchor="w")
+        parent_guess = self.dest_var.get().strip() or os.path.join(self.folder_var.get(), "Sorted")
+        known = sorted(set(self.load_setting("known_performers", []) or []) |
+                       set(learn_known_performers([parent_guess, self.folder_var.get()])), key=str.lower)
+        hits, _ = match_names(clips, known)
+        known_found = [(n, len(hits[n])) for n in known if hits[n]]
+        known_found.sort(key=lambda kv: -kv[1])
+        have = {n.lower() for n, _ in known_found}
+        found = known_found + [(n, k) for n, k in suggest_names(clips) if n.lower() not in have]
+        nk = len(known_found)
+        ttk.Label(sug, text=f"Names found ({len(found)}) - ★ = a performer you've already sorted "
+                            f"({len(known)} known). Select the real ones, then Add:").pack(anchor="w")
         lb_frame = ttk.Frame(sug)
         lb_frame.pack(fill="x")
         lb = tk.Listbox(lb_frame, selectmode="extended", height=6, exportselection=False)
@@ -2058,10 +2102,9 @@ class SortTab:
         lb.configure(yscrollcommand=lsb.set)
         lb.pack(side="left", fill="x", expand=True)
         lsb.pack(side="left", fill="y")
-        for name, n in found:
-            lb.insert("end", f"{name}   ({n} clip{'s' if n != 1 else ''})")
         for i, (name, n) in enumerate(found):
-            if n >= 2:
+            lb.insert("end", f"{'★ ' if i < nk else '   '}{name}   ({n} clip{'s' if n != 1 else ''})")
+            if i < nk or n >= 2:
                 lb.selection_set(i)
 
         def add_selected():
@@ -2071,7 +2114,22 @@ class SortTab:
                 cur = box.get("1.0", "end").strip()
                 box.delete("1.0", "end")
                 box.insert("1.0", "\n".join(([cur] if cur else []) + new))
-        ttk.Button(sug, text="Add selected names ↓", command=add_selected).pack(anchor="w", pady=(4, 0))
+        sb_row = ttk.Frame(sug)
+        sb_row.pack(fill="x", pady=(4, 0))
+        ttk.Button(sb_row, text="Add selected names ↓", command=add_selected).pack(side="left")
+
+        def learn():
+            d = filedialog.askdirectory(title="Folder with clips you've already named by performer",
+                                        initialdir=self.folder_var.get())
+            if not d:
+                return
+            got = learn_known_performers([d])
+            allk = sorted(set(self.load_setting("known_performers", []) or []) | set(got), key=str.lower)
+            self.save_setting("known_performers", allk)
+            win.destroy()
+            self._names_from_titles()
+            self.status_var.set(f"Learned {len(got)} performer names from {d} ({len(allk)} known in all).")
+        ttk.Button(sb_row, text="Learn names from my sorted clips…", command=learn).pack(side="left", padx=6)
         if not found:
             ttk.Label(sug, text="No names are written in these clips' titles or file names - type them below.",
                       foreground="#a33").pack(anchor="w")
@@ -2125,6 +2183,9 @@ class SortTab:
 
         def go():
             plan, parent = state["plan"], state["parent"]
+            used = {os.path.basename(os.path.dirname(d)) for _, d in plan}
+            self.save_setting("known_performers", sorted(set(self.load_setting("known_performers", []) or [])
+                                                         | used, key=str.lower))
             self.dest_var.set(parent)
             self.save_setting("sort_dest", parent)
 
@@ -2390,6 +2451,13 @@ def selftest(ffmpeg: str) -> int:
                         {"name": "Mia Rose Solo Scene.mp4"}])
     checks["finds names in titles"] = [n for n, _ in sn][:3] == ["Ann Lee", "Jane Doe", "Mia Rose"] and \
         scene_name({"name": "Jane Doe & Ann Lee - Hotel Fun.mp4"}, "Jane Doe", ["Ann Lee"]) == "Hotel Fun"
+    kd = os.path.join(t, "Known")
+    os.makedirs(os.path.join(kd, "Ann Lee"))
+    for fn in ("Ann Lee_Office Break_2020-01-02.mp4", "Ann Lee_01.mp4"):
+        shutil.copy(c, os.path.join(kd, "Ann Lee", fn))
+    os.makedirs(os.path.join(kd, "720p"))
+    shutil.copy(c, os.path.join(kd, "720p", "x.mp4"))
+    checks["learns known performers"] = learn_known_performers([kd]) == ["Ann Lee"]
     longer = dict(ib, width=ia["width"], height=ia["height"], duration=ia["duration"] + 5)
     checks["keeps longest when same quality"] = quality_score(longer) > quality_score(ia)
     if helper:
