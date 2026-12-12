@@ -1119,6 +1119,77 @@ def files_to_clips(paths) -> list[dict]:
     return out
 
 
+def quality_label(w: int, h: int) -> str:
+    """720p, 1080p, 2K, 4K (by the picture's short side), or e.g. 480p."""
+    short = min(w, h) if w and h else (h or 0)
+    if not short:
+        return ""
+    for limit, name in ((4320, "8K"), (2160, "4K"), (1440, "2K"), (1080, "1080p"), (720, "720p"),
+                        (480, "480p"), (360, "360p")):
+        if short >= limit * 0.92:
+            return name
+    return f"{short}p"
+
+
+def length_label(secs: float) -> str:
+    """Whole minutes: 28:24 -> '28m', 1:05:12 -> '65m' (a clip under a minute is '1m')."""
+    secs = int(secs or 0)
+    if not secs:
+        return ""
+    return f"{max(1, secs // 60)}m"
+
+
+DETAIL_SUFFIX = re.compile(r"(?:_(?:\d{3,4}p|2K|4K|8K))?(?:_(?:\d+h)?\d{1,4}m(?:\d{2}s)?)?(?: \(\d+\))?$")
+
+
+def clip_title(c: dict) -> str:
+    """The clip's title: what the site called it, else its own title tag, else a cleaned-up file name."""
+    src = c.get("source") or {}
+    stem = os.path.splitext(c.get("name", ""))[0]
+    for raw in (src.get("title", ""), (c.get("tags") or {}).get("title", ""), stem):
+        raw = (raw or "").strip()
+        if not raw or raw.lower() in (c.get("name", "").lower(), stem.lower()) and raw is not stem:
+            continue
+        t = DETAIL_SUFFIX.sub("", raw) if raw is stem else raw          # don't stack _720p_28m24s twice
+        t = _deslug(t)
+        t = SITE_JUNK.sub("", t)
+        t = re.sub(r"(?i)\b(?:\d{3,4}p|uhd|full ?hd|4k|2k)\b", " ", t)
+        t = re.sub(r"\s{2,}", " ", t).strip(" -–—:|.,_")
+        t = re.sub(r'[/:\\\x00-\x1f]', "-", t)
+        if NOT_A_TITLE.match(t) and raw is stem:
+            return re.sub(r"\s+", "_", t) if " " in t else t     # IMG_4432 stays IMG_4432
+        if len(re.sub(r"[^A-Za-z0-9]", "", t)) >= 2:
+            if t == t.lower():
+                t = " ".join(w[:1].upper() + w[1:] for w in t.split())
+            return t[:150]
+    return stem
+
+
+def details_name(c: dict) -> str:
+    """'Title_720p_28m.mp4'"""
+    ext = os.path.splitext(c["name"])[1].lower()
+    parts = [clip_title(c), quality_label(c.get("width", 0), c.get("height", 0)) if c.get("has_video") else "",
+             length_label(c.get("duration", 0))]
+    return "_".join(p for p in parts if p) + ext
+
+
+def plan_details_rename(clips: list[dict]) -> list[tuple[str, str]]:
+    """Rename each clip in its own folder to Title_Quality_Length. Never overwrites."""
+    plan, taken = [], set()
+    for c in clips:
+        folder = os.path.dirname(c["path"])
+        new = details_name(c)
+        stem, ext = os.path.splitext(new)
+        to, k = os.path.join(folder, new), 2
+        while (to in taken or os.path.exists(to)) and os.path.abspath(to) != os.path.abspath(c["path"]):
+            to = os.path.join(folder, f"{stem} ({k}){ext}")
+            k += 1
+        if os.path.abspath(to) != os.path.abspath(c["path"]):
+            taken.add(to)
+            plan.append((c["path"], to))
+    return plan
+
+
 def find_helper(ffmpeg: str | None) -> str | None:
     here = [os.path.dirname(ffmpeg)] if ffmpeg else []
     if getattr(sys, "_MEIPASS", None):
@@ -1429,7 +1500,8 @@ class SortTab:
         ttk.Button(namef, text="Name selected clips…", command=self._name_selected).pack(side="left", padx=4)
         ttk.Button(namef, text="Find names in titles…", command=self._names_from_titles).pack(side="left")
         ttk.Button(namef, text="Identify music…", command=self._identify_music).pack(side="left", padx=4)
-        ttk.Label(namef, text="  a folder per name, files named  Performer_Scene_Date",
+        ttk.Button(namef, text="Rename from details…", command=self._rename_details).pack(side="left")
+        ttk.Label(namef, text="  Title_720p_28m",
                   foreground="#888").pack(side="left")
         srt.columnconfigure(3, weight=1)
 
@@ -2162,14 +2234,14 @@ class SortTab:
         self._confirm_plan(f"Name {len(plan)} clip{'s' if len(plan) != 1 else ''} as {name}", plan, parent,
                            os.path.join(parent, name))
 
-    def _confirm_plan(self, title, plan, root, dest_label):
+    def _confirm_plan(self, title, plan, root, dest_label, note=None):
         """Show old -> new names, then move them when the user agrees."""
         win = tk.Toplevel(self.parent)
         win.title("Preview")
         win.geometry("880x480")
         ttk.Label(win, text=title, font=("TkDefaultFont", 13, "bold")).pack(anchor="w", padx=10, pady=(10, 2))
-        ttk.Label(win, text=f"Into {dest_label}.  Named  Performer_Scene_Date;  clips with no scene name "
-                            "become Performer_01_Date.", foreground="#666").pack(anchor="w", padx=10)
+        ttk.Label(win, text=note or (f"Into {dest_label}.  Named  Performer_Scene_Date;  clips with no scene "
+                                     "name become Performer_01_Date."), foreground="#666").pack(anchor="w", padx=10)
         tv = ttk.Treeview(win, columns=("new",), show="tree headings")
         tv.heading("#0", text="Now")
         tv.heading("new", text="New name")
@@ -2193,6 +2265,23 @@ class SortTab:
         ttk.Button(bar, text="Move & rename", command=go).pack(side="right", padx=6)
         win.transient(self.parent.winfo_toplevel())
         win.grab_set()
+
+    def _rename_details(self):
+        """Rename the selected clips Title_Quality_Length, in their own folders."""
+        if not self._need_items(self._rename_details):
+            return
+        clips = self._selected() or self._shown()
+        clips = [c for c in clips if not c.get("pending")]
+        if not clips:
+            return
+        plan = plan_details_rename(clips)
+        if not plan:
+            messagebox.showinfo("Rename from details", "Those clips already have those names.")
+            return
+        self._confirm_plan(f"Rename {len(plan)} clip{'s' if len(plan) != 1 else ''} from their details", plan,
+                           None, "the same folders",
+                           note="Title (from the site or the file), picture quality (720p, 1080p, 2K, 4K) and "
+                                "length.  They stay in the same folder.")
 
     def _names_from_titles(self):
         if not self._need_items(self._names_from_titles):
@@ -2561,7 +2650,10 @@ class SortTab:
                     c["path"] = moved[c["path"]]
                     c["name"] = os.path.basename(c["path"])
             self._populate()
-        msg = f"{'Copied' if copy else 'Moved'} {len(done)} clip{'s' if len(done) != 1 else ''} into {dest}."
+        if dest == "the same folders":
+            msg = f"Renamed {len(done)} clip{'s' if len(done) != 1 else ''}."
+        else:
+            msg = f"{'Copied' if copy else 'Moved'} {len(done)} clip{'s' if len(done) != 1 else ''} into {dest}."
         self.status_var.set(msg + (f"  {len(failed)} couldn't be {'copied' if copy else 'moved'}." if failed else ""))
         if failed:
             messagebox.showerror("Sort", "These couldn't be sorted:\n" +
@@ -2672,6 +2764,13 @@ def selftest(ffmpeg: str) -> int:
     checks["reads site download names"] = dn["source"].get("video_id") == "0qMwh76Nj5p" and \
         dn["source"].get("site") == "Eporner" and scene_name(dn, "Baby Cakes") == "Bounces On A Big Ball" \
         and folder_hint(dn) == "Baby Cakes"
+    dc = {"name": "EPORNER.COM - [0qMwh76Nj5p] Baby Cakes Bounces On A Big Ball (720).mp4", "path": "/x/a.mp4",
+          "width": 1280, "height": 720, "duration": 1704.2, "has_video": True}
+    dc["source"] = find_source("/x/" + dc["name"], {}, {})
+    again2 = dict(dc, name=details_name(dc), source={})
+    checks["rename from details"] = details_name(dc) == "Baby Cakes Bounces On A Big Ball_720p_28m.mp4" \
+        and details_name(again2) == details_name(dc) and quality_label(2560, 1440) == "2K" \
+        and quality_label(3840, 2160) == "4K" and length_label(3912) == "65m" and length_label(20) == "1m"
     checks["file name isn't a title"] = scene_name({"name": "different.mp4", "tags": {"title": "different.mp4"}},
                                                     "Jane Doe") == "Different"
     checks["reads performers from metadata"] = meta_performers({"tags": {
