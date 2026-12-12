@@ -50,7 +50,7 @@ APP_SUPPORT = clips_tab.APP_SUPPORT
 CACHE_PATH = os.path.join(APP_SUPPORT, "identify-cache.json")
 SOURCES_PATH = os.path.join(APP_SUPPORT, "download-sources.json")
 UNDO_PATH = os.path.join(APP_SUPPORT, "last-sort.json")
-ENGINE_VERSION = 3                      # bump to make old cached results be redone
+ENGINE_VERSION = 4                      # bump to make old cached results be redone
 FP_POINTS = (0.08, 0.27, 0.5, 0.73, 0.92)
 VISION_POINTS = (0.15, 0.5, 0.85)
 
@@ -290,22 +290,28 @@ def orientation(w: int, h: int) -> str:
 
 # ---------------------------------------------------------------- fingerprint (duplicates)
 def _dhash_at(ffmpeg: str, path: str, t: float) -> int | None:
+    """128-bit picture fingerprint of one frame (left-right and top-bottom changes).
+    -1 for a frame too plain to tell anything (black, one colour, a smooth fade)."""
     try:
         r = subprocess.run([ffmpeg, "-hide_banner", "-loglevel", "error", "-ss", f"{t:.2f}", "-i", path,
-                            "-frames:v", "1", "-vf", "scale=9:8:flags=area,format=gray",
+                            "-frames:v", "1", "-vf", "scale=9:9:flags=area,format=gray",
                             "-f", "rawvideo", "-"], capture_output=True, timeout=30)
     except Exception:  # noqa: BLE001
         return None
     px = r.stdout
-    if len(px) < 72:
+    if len(px) < 81:
         return None
+    if max(px[:81]) - min(px[:81]) < 6:
+        return -1
     bits = 0
     for y in range(8):
-        row = px[y * 9:(y + 1) * 9]
         for x in range(8):
-            bits = (bits << 1) | (1 if row[x] > row[x + 1] else 0)
-    # A flat (black/blank) frame tells us nothing
-    if max(px[:72]) - min(px[:72]) < 6:
+            bits = (bits << 1) | (1 if px[y * 9 + x] > px[y * 9 + x + 1] else 0)
+    for y in range(8):
+        for x in range(8):
+            bits = (bits << 1) | (1 if px[y * 9 + x] > px[(y + 1) * 9 + x] else 0)
+    ones = bin(bits).count("1")
+    if ones < 10 or ones > 118:
         return -1
     return bits
 
@@ -349,7 +355,7 @@ def same_video(a: dict, b: dict) -> bool:
         return False
     dists = sorted(_ham(x, y) for x, y in pairs)
     # most frames must match closely (allows one odd frame, e.g. a different intro)
-    return sum(dists[:-1]) / (len(dists) - 1) <= 8 and dists[len(dists) // 2] <= 10
+    return sum(dists[:-1]) / (len(dists) - 1) <= 14 and dists[len(dists) // 2] <= 18
 
 
 def quality_score(c: dict) -> tuple:
@@ -940,6 +946,8 @@ def describe(c: dict) -> str:
 GRID_BG, TILE_BG, TILE_SEL = "#1c1c1e", "#2c2c2e", "#0a64d8"
 TILE = (192, 108)          # starting size; resized so 5 fit across
 PER_ROW = 5
+DETAIL_W = 290
+PREVIEW = (DETAIL_W, int(DETAIL_W * 9 / 16))
 
 
 class SortTab:
@@ -1018,11 +1026,16 @@ class SortTab:
         ttk.Entry(prog, textvariable=self.search_var, width=16).pack(side="left")
         self.search_var.trace_add("write", lambda *a: self._populate())
 
-        panes = ttk.Panedwindow(f, orient="horizontal")
-        panes.grid(row=2, column=0, sticky="nsew", **pad)
-        left, right = ttk.Frame(panes), ttk.Frame(panes)
-        panes.add(left, weight=3)
-        panes.add(right, weight=1)
+        # thumbnails take all the room; a narrow details column sits on the right
+        body = ttk.Frame(f)
+        body.grid(row=2, column=0, sticky="nsew", **pad)
+        body.columnconfigure(0, weight=1, minsize=400)
+        body.columnconfigure(1, weight=0, minsize=DETAIL_W + 10)
+        body.rowconfigure(0, weight=1)
+        left = ttk.Frame(body)
+        left.grid(row=0, column=0, sticky="nsew")
+        right = ttk.Frame(body, width=DETAIL_W + 10)
+        right.grid(row=0, column=1, sticky="ns")
 
         # toolbar: view switch + select all / none
         tb = ttk.Frame(left)
@@ -1089,17 +1102,21 @@ class SortTab:
         self.empty.place(relx=0.5, rely=0.4, anchor="center")
         self._then = None
 
-        self.preview = tk.Label(right, background="#1c1c1e", borderwidth=0, width=360, height=203)
-        self.preview.pack(anchor="nw", padx=(8, 0))
+        self.preview = tk.Label(right, background="#1c1c1e", borderwidth=0)
+        self.preview.pack(anchor="nw", padx=(10, 0))
+        if Image:
+            self.images["preview"] = ImageTk.PhotoImage(clips_tab.placeholder(PREVIEW, False))
+            self.preview.config(image=self.images["preview"])
         bb = ttk.Frame(right)
-        bb.pack(fill="x", padx=(8, 0), pady=4)
-        ttk.Button(bb, text="Watch in Clips", command=self._open_clips).pack(side="left")
-        ttk.Button(bb, text="Show in Finder", command=self._reveal).pack(side="left", padx=4)
-        ttk.Button(bb, text="Open link", command=self._open_link).pack(side="left")
-        ttk.Button(bb, text="View its folder in Clips", command=self._folder_in_clips).pack(side="left", padx=4)
+        bb.pack(fill="x", padx=(10, 0), pady=4)
+        for n, (txt, cmd) in enumerate((("Watch in Clips", self._open_clips), ("Show in Finder", self._reveal),
+                                        ("Open link", self._open_link), ("Folder in Clips", self._folder_in_clips))):
+            ttk.Button(bb, text=txt, command=cmd).grid(row=n // 2, column=n % 2, sticky="ew", padx=1, pady=1)
+        bb.columnconfigure(0, weight=1)
+        bb.columnconfigure(1, weight=1)
         tf = ttk.Frame(right)
-        tf.pack(fill="both", expand=True, padx=(8, 0))
-        self.info = tk.Text(tf, wrap="word", height=12, width=44, borderwidth=0, highlightthickness=0,
+        tf.pack(fill="both", expand=True, padx=(10, 0))
+        self.info = tk.Text(tf, wrap="word", height=12, width=34, borderwidth=0, highlightthickness=0,
                             font=("TkDefaultFont", 12), padx=6, pady=6)
         isb = ttk.Scrollbar(tf, command=self.info.yview)
         self.info.configure(yscrollcommand=isb.set)
@@ -1512,17 +1529,17 @@ class SortTab:
                 self.msgs.put(("thumb", self.gen, c["path"], t))
             threading.Thread(target=load, daemon=True).start()
         elif Image:
-            self.images["preview"] = ImageTk.PhotoImage(clips_tab.placeholder((360, 203), True))
-            self.preview.config(image=self.images["preview"], width=360, height=203)
+            self.images["preview"] = ImageTk.PhotoImage(clips_tab.placeholder(PREVIEW, True))
+            self.preview.config(image=self.images["preview"])
 
     def _show_thumb(self, path, thumb):
         sel = self._selected()
         if not sel or sel[0]["path"] != path or not thumb:
             return
         try:
-            img = Image.open(thumb).convert("RGB").resize((360, 203), Image.LANCZOS)
+            img = Image.open(thumb).convert("RGB").resize(PREVIEW, Image.LANCZOS)
             self.images["preview"] = ImageTk.PhotoImage(img)
-            self.preview.config(image=self.images["preview"], width=360, height=203)
+            self.preview.config(image=self.images["preview"])
         except Exception:  # noqa: BLE001
             pass
 
