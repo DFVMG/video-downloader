@@ -336,10 +336,12 @@ class ClipsTab:
         self.qt_btn = ttk.Button(bb, text="Open in QuickTime", command=self._quicktime)
         self.qt_btn.grid(row=0, column=0, sticky="ew", padx=(0, 6), pady=2)
         ttk.Button(bb, text="Show in Finder", command=self._reveal).grid(row=0, column=1, sticky="ew", padx=(0, 6), pady=2)
-        ttk.Button(bb, text="Convert…", command=self._convert).grid(row=0, column=2, sticky="ew", pady=2)
+        if self.send_to_convert:
+            ttk.Button(bb, text="Convert…", command=self._convert).grid(row=0, column=2, sticky="ew", pady=2)
         ttk.Button(bb, text="Rename…", command=self._rename).grid(row=1, column=0, sticky="ew", padx=(0, 6), pady=2)
         ttk.Button(bb, text="Move to Trash", command=self._trash).grid(row=1, column=1, sticky="ew", padx=(0, 6), pady=2)
-        ttk.Button(bb, text="Upscale…", command=self._upscale).grid(row=1, column=2, sticky="ew", pady=2)
+        if self.send_to_upscale:
+            ttk.Button(bb, text="Upscale…", command=self._upscale).grid(row=1, column=2, sticky="ew", pady=2)
         for i in range(3):
             bb.columnconfigure(i, weight=1)
         ttk.Label(info, text="↑ ↓ choose a clip • Return or Space plays/pauses (or click the picture) • "
