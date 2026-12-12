@@ -642,6 +642,21 @@ def plan_sort(clips: list[dict], dest: str, first: str, second: str = NONE) -> l
     return plan
 
 
+def _carry_source(src: str, dst: str, copy: bool):
+    """A renamed clip keeps its 'where it came from' info."""
+    a, b = os.path.basename(src), os.path.basename(dst)
+    if a == b:
+        return
+    with _lock:
+        data = _load_json(SOURCES_PATH, {})
+        if a in data:
+            data[b] = data[a] if copy else data.pop(a)
+            try:
+                _save_json(SOURCES_PATH, data)
+            except OSError:
+                pass
+
+
 def do_sort(plan, copy: bool, progress=None, root: str | None = None) -> tuple[list, list]:
     done, failed = [], []
     root = root or (os.path.commonpath([os.path.dirname(d) for _, d in plan]) if plan else "")
@@ -656,6 +671,7 @@ def do_sort(plan, copy: bool, progress=None, root: str | None = None) -> tuple[l
             else:
                 shutil.move(src, dst)
             done.append((src, dst))
+            _carry_source(src, dst, copy)
         except Exception as e:  # noqa: BLE001
             failed.append((src, str(e)))
         if progress:
@@ -683,6 +699,7 @@ def undo_last_sort() -> tuple[int, list]:
                     raise FileExistsError(f"something is already at {src}")
                 os.makedirs(os.path.dirname(src), exist_ok=True)
                 shutil.move(dst, src)
+                _carry_source(dst, src, False)
             n += 1
             # tidy away folders the sort made that are now empty
             root = data.get("root") or ""
@@ -703,7 +720,7 @@ def undo_last_sort() -> tuple[int, list]:
 
 def _next_number(folder: str, name: str) -> int:
     """1 + the highest Name_NN already in the folder."""
-    rx = re.compile(r"^" + re.escape(name) + r"_(\d+)(?: \(\d+\))?\.[^.]+$", re.IGNORECASE)
+    rx = re.compile(r"^" + re.escape(name) + r"_(\d+)(?: \(\d+\))*\.[^.]+$", re.IGNORECASE)
     hi = 0
     try:
         for f in os.listdir(folder):
@@ -715,22 +732,86 @@ def _next_number(folder: str, name: str) -> int:
     return hi + 1
 
 
-def plan_naming(clips: list[dict], parent: str, name: str) -> list[tuple[str, str]]:
-    """Move clips into parent/<name>/ as <name>_01.ext, <name>_02.ext ... continuing any
-    numbering already there. Oldest clip gets the lowest number."""
+SITE_JUNK = re.compile(
+    r"\s*[-|–—:]\s*(?:xhamster|spankbang|eporner|pornhub|xvideos|xnxx|redtube|youporn|tube8|"
+    r"porntrex|hqporner|txxx|beeg|motherless|youtube|vimeo|free porn.*|porn videos?.*|hd porn.*)\b.*$",
+    re.IGNORECASE)
+NOT_A_TITLE = re.compile(r"^(?:img|mov|vid|dsc|pxl|clip|video|untitled|download|screen recording)[\s_-]*\d*$|"
+                         r"^[0-9a-f_\-\s]{6,}$|^\d+$", re.IGNORECASE)
+
+
+def scene_name(c: dict, model: str) -> str:
+    """The scene's title, from what the site said or the file's tags or name - with the
+    model's name, site names and video junk taken off. '' if there's nothing useful."""
+    src = c.get("source") or {}
+    tags = c.get("tags") or {}
+    stem = os.path.splitext(c.get("name", ""))[0]
+    for raw in (src.get("title", ""), tags.get("title", ""), stem):
+        t = re.sub(r"[_]+", " ", raw or "").strip()
+        t = re.sub(r"\s*[\(\[](?:\d{3,4}p|hd|4k|uhd|full ?hd|\d+fps)[\)\]]", "", t, flags=re.IGNORECASE)
+        t = SITE_JUNK.sub("", t)
+        t = re.sub(r"(?i)\b(?:\d{3,4}p|uhd|full ?hd|hd|4k|\d+fps|x264|h264|hevc|web-?dl)\b", " ", t)
+        if model:
+            parts = [re.escape(w) for w in model.split()]
+            pat = r"[\s._-]*".join(parts)
+            t = re.sub(r"(?i)\b" + pat + r"\b", " ", t)
+            t = re.sub(r"(?i)\b" + "".join(parts) + r"\b", " ", t)
+        t = re.sub(r"(?i)^\s*(?:in|with|and|&|-|–|—|:|\|)\s+", "", t.strip())
+        t = re.sub(r"\s{2,}", " ", t).strip(" -–—:|.,_")
+        t = re.sub(r"(?i)[\s(]*\b(19|20)\d{2}\)?$", "", t).strip(" -–—:|.,_(")   # year goes at the end anyway
+        if re.fullmatch(r"(?i)" + re.escape(safe_folder_name(model)) + r"[ _]\d+(?: \((?:19|20)\d{2}\))?", raw or ""):
+            continue                                       # one of our own Name_01 names
+        if len(re.sub(r"[^A-Za-z]", "", t)) >= 3 and not NOT_A_TITLE.match(t):
+            if t == t.lower():
+                t = " ".join(w[:1].upper() + w[1:] for w in t.split())
+            return t[:120]
+    return ""
+
+
+def year_made(c: dict) -> str:
+    """Year the clip was produced: the file's date tag, else when the site published it."""
+    tags = c.get("tags") or {}
+    for v in (tags.get("date"), tags.get("year"), tags.get("com.apple.quicktime.creationdate"),
+              (c.get("source") or {}).get("uploaded")):
+        m = re.match(r"((?:19|20)\d{2})", str(v or ""))
+        if m and int(m.group(1)) <= time.localtime().tm_year:
+            return m.group(1)
+    for raw in ((c.get("source") or {}).get("title", ""), c.get("name", "")):
+        m = re.search(r"[\(\[\s_.-]((?:19|20)\d{2})[\)\]\s_.-]", f" {raw} ")
+        if m and 1990 <= int(m.group(1)) <= time.localtime().tm_year:
+            return m.group(1)
+    return ""
+
+
+def plan_naming(clips: list[dict], parent: str, name: str, scenes: bool = True) -> list[tuple[str, str]]:
+    """Move clips into parent/<name>/ named 'Name - Scene (Year).ext'. A clip with no
+    scene name becomes 'Name_01 (Year).ext', numbered on from any already there.
+    With scenes=False every clip is Name_01, Name_02 ..."""
     name = safe_folder_name(name)
     folder = os.path.join(parent, name)
     n = _next_number(folder, name)
-    total = n - 1 + len(clips)
-    width = max(2, len(str(total)))
+    width = max(2, len(str(n - 1 + len(clips))))
     plan, taken = [], set()
+    bad = r'[/:\\\x00-\x1f]'
     for c in sorted(clips, key=lambda c: (c.get("mtime", 0), c["name"])):
         ext = os.path.splitext(c["name"])[1].lower()
-        while True:
-            to = os.path.join(folder, f"{name}_{n:0{width}d}{ext}")
-            n += 1
-            if to not in taken and not os.path.exists(to):
-                break
+        scene = re.sub(bad, "-", scene_name(c, name)) if scenes else ""
+        year = year_made(c) if scenes else ""
+        y = f" ({year})" if year else ""
+        if scene:
+            stem = f"{name} - {scene}{y}"
+            to, k = os.path.join(folder, stem + ext), 2
+            while to in taken or (os.path.exists(to) and os.path.abspath(to) != os.path.abspath(c["path"])):
+                to = os.path.join(folder, f"{stem} ({k}){ext}")
+                k += 1
+        else:
+            while True:
+                to = os.path.join(folder, f"{name}_{n:0{width}d}{y}{ext}")
+                n += 1
+                if to not in taken and not os.path.exists(to):
+                    break
+        if os.path.abspath(to) == os.path.abspath(c["path"]):
+            continue
         taken.add(to)
         plan.append((c["path"], to))
     return plan
@@ -1002,7 +1083,7 @@ class SortTab:
         ttk.Button(namef, text="Name selected clips…", command=self._name_selected).pack(side="left", padx=4)
         ttk.Button(namef, text="Find names in titles…", command=self._names_from_titles).pack(side="left")
         ttk.Button(namef, text="Identify music…", command=self._identify_music).pack(side="left", padx=4)
-        ttk.Label(namef, text="  a folder per name, files renamed Name_01, Name_02 …",
+        ttk.Label(namef, text="  a folder per name, files named  Model - Scene (Year)",
                   foreground="#888").pack(side="left")
         srt.columnconfigure(3, weight=1)
 
@@ -1472,18 +1553,43 @@ class SortTab:
         self.dest_var.set(parent)
         self.save_setting("sort_dest", parent)
         plan = plan_naming(clips, parent, name)
-        first, last = os.path.basename(plan[0][1]), os.path.basename(plan[-1][1])
-        if not messagebox.askyesno("Name clips", f"Move {len(plan)} clip{'s' if len(plan) != 1 else ''} into\n"
-                                                 f"{os.path.join(parent, name)}\n\nand rename them "
-                                                 f"{first}" + (f" … {last}" if len(plan) > 1 else "") +
-                                   "?\n\nYou can Undo afterwards."):
+        if not plan:
+            messagebox.showinfo("Name clips", "Those clips already have those names.")
             return
+        self._confirm_plan(f"Name {len(plan)} clip{'s' if len(plan) != 1 else ''} as {name}", plan, parent,
+                           os.path.join(parent, name))
 
-        def work():
-            done, failed = do_sort(plan, False, lambda i, n: self.msgs.put(("sortprog", self.gen, i, n)),
-                                   root=parent)
-            self.msgs.put(("sorted", self.gen, done, failed, False, os.path.join(parent, name)))
-        threading.Thread(target=work, daemon=True).start()
+    def _confirm_plan(self, title, plan, root, dest_label):
+        """Show old -> new names, then move them when the user agrees."""
+        win = tk.Toplevel(self.parent)
+        win.title("Preview")
+        win.geometry("880x480")
+        ttk.Label(win, text=title, font=("TkDefaultFont", 13, "bold")).pack(anchor="w", padx=10, pady=(10, 2))
+        ttk.Label(win, text=f"Into {dest_label}.  Named  Model - Scene (Year);  clips with no scene name "
+                            "become Model_01 (Year).", foreground="#666").pack(anchor="w", padx=10)
+        tv = ttk.Treeview(win, columns=("new",), show="tree headings")
+        tv.heading("#0", text="Now")
+        tv.heading("new", text="New name")
+        tv.column("#0", width=380)
+        tv.column("new", width=440)
+        tv.pack(fill="both", expand=True, padx=10, pady=6)
+        for src, dst in plan:
+            tv.insert("", "end", text=os.path.basename(src), values=(os.path.basename(dst),))
+        bar = ttk.Frame(win)
+        bar.pack(fill="x", padx=10, pady=(0, 10))
+        ttk.Label(bar, text="Nothing is overwritten. You can Undo afterwards.", foreground="#666").pack(side="left")
+
+        def go():
+            def work():
+                done, failed = do_sort(plan, False, lambda i, n: self.msgs.put(("sortprog", self.gen, i, n)),
+                                       root=root)
+                self.msgs.put(("sorted", self.gen, done, failed, False, dest_label))
+            threading.Thread(target=work, daemon=True).start()
+            win.destroy()
+        ttk.Button(bar, text="Cancel", command=win.destroy).pack(side="right")
+        ttk.Button(bar, text="Move & rename", command=go).pack(side="right", padx=6)
+        win.transient(self.parent.winfo_toplevel())
+        win.grab_set()
 
     def _names_from_titles(self):
         if not self._need_items(self._names_from_titles):
@@ -1792,8 +1898,14 @@ def selftest(ffmpeg: str) -> int:
     nplan = plan_naming([ia, ic], os.path.join(t, "Named"), "Jane Doe")
     ndone, nfail = do_sort(nplan, copy=True, root=os.path.join(t, "Named"))
     again = plan_naming([ib], os.path.join(t, "Named"), "Jane Doe")
-    checks["naming"] = not nfail and sorted(os.listdir(os.path.join(t, "Named", "Jane Doe"))) == \
-        ["Jane Doe_01.mp4", "Jane Doe_02.mp4"] and os.path.basename(again[0][1]) == "Jane Doe_03.webm"
+    named = sorted(os.listdir(os.path.join(t, "Named", "Jane Doe")))
+    checks["naming"] = not nfail and named == ["Jane Doe - Clip A.mp4", "Jane Doe - Different.mp4"] \
+        and os.path.basename(again[0][1]) == "Jane Doe - Clip A Small Copy.webm"
+    plain = plan_naming([ia, ic], os.path.join(t, "Named"), "Jane Doe", scenes=False)
+    checks["numbered names"] = [os.path.basename(d) for _, d in plain] == ["Jane Doe_01.mp4", "Jane Doe_02.mp4"]
+    checks["scene + year"] = scene_name({"name": "x.mp4", "source": {"title": "Jane Doe in Pool Party - xHamster",
+                                                                      "uploaded": "20190312"}}, "Jane Doe") \
+        == "Pool Party" and year_made({"name": "x.mp4", "source": {"uploaded": "20190312"}}) == "2019"
     m, left = match_names([dict(ia, name="Jane_Doe scene 2.mp4"), dict(ib, name="janedoe-xyz.mp4"),
                            dict(ic, name="other.mp4")], ["Jane Doe", "Sam"])
     checks["name matching"] = len(m["Jane Doe"]) == 2 and not m["Sam"] and len(left) == 1
