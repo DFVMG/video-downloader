@@ -1514,6 +1514,8 @@ class SortTab:
         ttk.Label(top, text="Folder:").pack(side="left")
         start = self.load_setting("sort_folder", None) or \
             (self.clips_folder() if self.clips_folder else clips_tab.DEFAULT_FOLDER)
+        if not self.open_in_clips:
+            start = ""                     # standalone app: every launch starts with a blank viewer
         self.folder_var = tk.StringVar(value=start)
         fe = ttk.Entry(top, textvariable=self.folder_var, width=30)
         fe.pack(side="left", padx=4, fill="x", expand=True)
@@ -1655,7 +1657,11 @@ class SortTab:
         self.info.configure(yscrollcommand=isb.set)
         self.info.pack(side="left", fill="both", expand=True)
         isb.pack(side="right", fill="y")
-        self._set_info("Click Choose clips… or Whole folder… to start.\n\nThe app reads each clip's details, "
+        self._set_info("Click Choose clips… or Whole folder… to start.\n\nThen click ▶ Update clips: it reads "
+                       "each file and shows the new names before anything changes - clips as "
+                       "Performer - Title_720p_28m, movies as Title_2021_1080, TV as Title_S01.E01_1080p.\n\n"
+                       "Everything happens on this Mac - nothing is uploaded." if not self.open_in_clips else
+                       "Choose a folder and click Identify clips.\n\nThe app reads each clip's details, "
                        "works out where it came from, looks at a few frames and listens to the sound to "
                        "tag what's in it, and finds duplicates. Then sort them into folders below.\n\n"
                        "Everything happens on this Mac - nothing is uploaded.")
