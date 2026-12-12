@@ -2329,6 +2329,20 @@ def main():
             print("Sort tab info starts:", text.splitlines()[0])
             if len(st.tree.get_children()) != 2 or "WHAT'S IN IT" not in text:
                 problems.append("sort tab list")
+            st.folder_var.set(t)
+            st.start()
+            for _ in range(600):
+                root.update()
+                time.sleep(0.05)
+                if not st.busy and st.items and not any(c.get("pending") for c in st.items.values()):
+                    break
+            for _ in range(20):
+                root.update()
+                time.sleep(0.05)
+            print("Thumbnail grid: tiles", len(st.tiles), "| pictures", len(st.gimgs), "| selected",
+                  len(st.tree.selection()), "of", len(st.tree.get_children()))
+            if not st.tiles or len(st.tree.selection()) != len(st.tree.get_children()) or not st.gimgs:
+                problems.append("thumbnail grid")
             app.notebook.select(app.notebook.tabs()[-1])
             root.update()
             app.clips.show_folder(t)

@@ -923,6 +923,10 @@ def describe(c: dict) -> str:
 
 
 # ================================================================ the tab
+GRID_BG, TILE_BG, TILE_SEL = "#1c1c1e", "#2c2c2e", "#0a64d8"
+TILE = (192, 108)
+
+
 class SortTab:
     COLS = (("category", "What's in it", 130), ("tags", "Tags", 200), ("res", "Quality", 70),
             ("length", "Length", 60), ("orient", "Shape", 80), ("source", "Source", 110),
@@ -952,6 +956,8 @@ class SortTab:
     # ---------- UI ----------
     def _build(self):
         f = self.parent
+        self.ph_tile = ImageTk.PhotoImage(clips_tab.placeholder(TILE, False)) if Image else None
+        self.ph_tile_a = ImageTk.PhotoImage(clips_tab.placeholder(TILE, True)) if Image else None
         f.columnconfigure(0, weight=1)
         f.rowconfigure(2, weight=1)
         pad = {"padx": 10, "pady": 4}
@@ -1001,28 +1007,68 @@ class SortTab:
         panes.add(left, weight=3)
         panes.add(right, weight=1)
 
+        # toolbar: view switch + select all / none
+        tb = ttk.Frame(left)
+        tb.pack(fill="x", pady=(0, 4))
+        ttk.Label(tb, text="View:").pack(side="left")
+        self.view_var = tk.StringVar(value=self.load_setting("sort_view", "grid"))
+        ttk.Radiobutton(tb, text="Thumbnails", variable=self.view_var, value="grid",
+                        command=self._apply_view).pack(side="left", padx=(4, 0))
+        ttk.Radiobutton(tb, text="List", variable=self.view_var, value="list",
+                        command=self._apply_view).pack(side="left", padx=(4, 12))
+        ttk.Button(tb, text="Select all", command=self._select_all).pack(side="left")
+        ttk.Button(tb, text="Select none", command=lambda: self.tree.selection_set(())).pack(side="left", padx=4)
+        self.count_var = tk.StringVar(value="")
+        ttk.Label(tb, textvariable=self.count_var, foreground="#888").pack(side="left", padx=8)
+        lc = ttk.Frame(left)
+        lc.pack(fill="both", expand=True)
+        self.lc = lc
+
         cols = tuple(c for c, _, _ in self.COLS)
-        self.tree = ttk.Treeview(left, columns=cols, show="tree headings", selectmode="extended")
+        self.list_box = ttk.Frame(lc)
+        self.tree = ttk.Treeview(self.list_box, columns=cols, show="tree headings", selectmode="extended")
         self.tree.heading("#0", text="Clip", command=lambda: self._sort_by("name"))
         self.tree.column("#0", width=230, minwidth=120, stretch=True)
         for c, t, w in self.COLS:
             self.tree.heading(c, text=t, command=lambda c=c: self._sort_by(c))
             self.tree.column(c, width=w, minwidth=40, stretch=False)
-        sb = ttk.Scrollbar(left, command=self.tree.yview)
-        xsb = ttk.Scrollbar(left, orient="horizontal", command=self.tree.xview)
+        sb = ttk.Scrollbar(self.list_box, command=self.tree.yview)
+        xsb = ttk.Scrollbar(self.list_box, orient="horizontal", command=self.tree.xview)
         self.tree.configure(yscrollcommand=sb.set, xscrollcommand=xsb.set)
-        left.columnconfigure(0, weight=1)
-        left.rowconfigure(0, weight=1)
+        self.list_box.columnconfigure(0, weight=1)
+        self.list_box.rowconfigure(0, weight=1)
         self.tree.grid(row=0, column=0, sticky="nsew")
         sb.grid(row=0, column=1, sticky="ns")
         xsb.grid(row=1, column=0, sticky="ew")
         self.tree.tag_configure("dupx", foreground="#c0392b")
         self.tree.tag_configure("dupk", foreground="#1e8449")
-        self.tree.bind("<<TreeviewSelect>>", lambda e: self._show())
+        self.tree.bind("<<TreeviewSelect>>", lambda e: (self._paint_tiles(), self._show()))
         self.tree.bind("<Double-1>", lambda e: self._open_clips())
         self.sort_col, self.sort_rev = "name", False
-        self.empty = ttk.Label(left, text="Choose a folder - its clips are identified automatically.\n"
-                                          "(Or click ▶ Identify clips.)", foreground="#888", justify="center")
+
+        # thumbnail grid
+        self.grid_box = tk.Frame(lc, background=GRID_BG)
+        self.gcanvas = tk.Canvas(self.grid_box, background=GRID_BG, highlightthickness=0, borderwidth=0)
+        gsb = ttk.Scrollbar(self.grid_box, command=self.gcanvas.yview)
+        self.gcanvas.configure(yscrollcommand=gsb.set)
+        gsb.pack(side="right", fill="y")
+        self.gcanvas.pack(side="left", fill="both", expand=True)
+        self.ginner = tk.Frame(self.gcanvas, background=GRID_BG)
+        self.gcanvas.create_window(0, 0, window=self.ginner, anchor="nw")
+        self.ginner.bind("<Configure>", lambda e: self.gcanvas.configure(scrollregion=self.gcanvas.bbox("all")))
+        self.gcanvas.bind("<Configure>", lambda e: self._layout_tiles())
+        for w in (self.gcanvas, self.ginner):
+            w.bind("<MouseWheel>", self._grid_wheel)
+            w.bind("<Button-1>", lambda e: self.tree.selection_set(()))
+        self.tiles: dict[str, dict] = {}
+        self.gimgs: dict[str, object] = {}
+        self._cols = 0
+        self._order: list[str] = []
+        self._anchor = None
+        self._apply_view()
+
+        self.empty = ttk.Label(lc, text="Choose a folder - its clips show up here right away.",
+                               foreground="#888", justify="center")
         self.empty.place(relx=0.5, rely=0.4, anchor="center")
         self._then = None
 
@@ -1158,12 +1204,28 @@ class SortTab:
         self.status_var.set("Stopped.")
         self._then = None
 
+    @staticmethod
+    def _iid(path):
+        return "s" + hashlib.sha1(path.encode()).hexdigest()[:16]
+
     def _cache_key(self, path, st):
         return f"{path}|{st.st_size}|{int(st.st_mtime)}"
 
     def _worker(self, gen, folder, recursive, look):
         found = clips_tab.scan_folder(folder, recursive)
         self.msgs.put(("count", gen, len(found)))
+        self.msgs.put(("found", gen, found))
+
+        def thumbs():
+            for c in found:
+                if gen != self.gen:
+                    return
+                if c.get("audio_only") or not Image:
+                    continue
+                t = clips_tab.make_thumbnail(self.ffmpeg, c["path"], c["mtime"], 0)
+                if t:
+                    self.msgs.put(("gthumb", gen, c["path"], t))
+        threading.Thread(target=thumbs, daemon=True).start()
         sources = _load_json(SOURCES_PATH, {})
         jobs = queue.Queue()
         for c in found:
@@ -1236,11 +1298,31 @@ class SortTab:
                 if kind == "count":
                     self.bar.config(maximum=max(1, m[2]), value=0)
                     self.status_var.set(f"Identifying {m[2]} clips…" if m[2] else "No clips in that folder.")
+                elif kind == "found":
+                    for c in m[2]:
+                        iid = self._iid(c["path"])
+                        self.items[iid] = dict(c, category="Identifying…", has_video=not c["audio_only"],
+                                               source={}, pending=True)
+                    self._populate()
+                    self._select_all()
+                    if not m[2]:
+                        self.empty.config(text="No video or audio clips in that folder.")
+                        self.empty.place(relx=0.5, rely=0.4, anchor="center")
+                elif kind == "gthumb":
+                    self._set_tile_image(self._iid(m[2]), m[3])
                 elif kind == "item":
                     info = m[2]
-                    iid = "s" + hashlib.sha1(info["path"].encode()).hexdigest()[:16]
+                    iid = self._iid(info["path"])
                     self.items[iid] = info
-                    changed = True
+                    if self.tree.exists(iid):
+                        tag = ("dupk",) if info.get("dup_keep") else ("dupx",) if info.get("dup") else ()
+                        self.tree.item(iid, values=self._values(info), tags=tag)
+                        if iid in self.tiles:
+                            self._tile_text(iid)
+                        if iid in self.tree.selection()[:1]:
+                            self._show()
+                    else:
+                        changed = True
                 elif kind == "progress":
                     self.bar.config(value=m[2])
                     self.status_var.set(f"Identifying… {m[2]} of {m[3]}")
@@ -1327,6 +1409,8 @@ class SortTab:
         return True
 
     def _values(self, c):
+        if c.get("pending"):
+            return ("Identifying…", "", "", "", "", "", "", "")
         dup = ""
         if c.get("dup"):
             dup = f"#{c['dup']} " + ("best" if c.get("dup_keep") else "extra")
@@ -1367,6 +1451,7 @@ class SortTab:
         keep = [i for i in sel if self.tree.exists(i)]
         if keep:
             self.tree.selection_set(keep)
+        self._sync_grid(list(self.tree.get_children()))
         if self.tree.get_children():
             self.empty.place_forget()
 
@@ -1381,7 +1466,9 @@ class SortTab:
         if not sel:
             return
         c = sel[0]
-        self._set_info(describe(c))
+        n = len(sel)
+        head = f"{n} clips selected - showing the first.\n\n" if n > 1 else ""
+        self._set_info(head + (f"{c['name']}\n\nIdentifying…" if c.get("pending") else describe(c)))
         if Image and self.ffmpeg and c.get("has_video"):
             def load():
                 t = clips_tab.make_thumbnail(self.ffmpeg, c["path"], c["mtime"], c.get("duration", 0))
@@ -1401,6 +1488,134 @@ class SortTab:
             self.preview.config(image=self.images["preview"], width=360, height=203)
         except Exception:  # noqa: BLE001
             pass
+
+    # ---------- thumbnail grid ----------
+    def _apply_view(self):
+        v = self.view_var.get()
+        self.save_setting("sort_view", v)
+        (self.list_box if v == "grid" else self.grid_box).pack_forget()
+        (self.grid_box if v == "grid" else self.list_box).pack(fill="both", expand=True)
+        if v == "grid":
+            self._layout_tiles(force=True)
+
+    def _grid_wheel(self, e):
+        d = e.delta
+        if abs(d) >= 120:
+            d //= 120
+        self.gcanvas.yview_scroll(-d, "units")
+        return "break"
+
+    def _tile_for(self, iid):
+        t = self.tiles.get(iid)
+        if t:
+            return t
+        fr = tk.Frame(self.ginner, background=TILE_BG, padx=4, pady=4)
+        img = tk.Label(fr, background=TILE_BG, width=TILE[0], height=TILE[1], borderwidth=0)
+        img.pack()
+        name = tk.Label(fr, background=TILE_BG, foreground="#f2f2f7", font=("TkDefaultFont", 11),
+                        wraplength=TILE[0], justify="left", anchor="w", width=1)
+        name.pack(fill="x")
+        sub = tk.Label(fr, background=TILE_BG, foreground="#a0a0a8", font=("TkDefaultFont", 10),
+                       anchor="w", width=1)
+        sub.pack(fill="x")
+        t = {"frame": fr, "img": img, "name": name, "sub": sub, "sel": None}
+        for w in (fr, img, name, sub):
+            w.bind("<Button-1>", lambda e, i=iid: self._tile_click(i, e))
+            w.bind("<Double-Button-1>", lambda e, i=iid: (self.tree.selection_set((i,)), self._open_clips()))
+            w.bind("<MouseWheel>", self._grid_wheel)
+        self.tiles[iid] = t
+        if self.ph_tile:
+            audio = not self.items[iid].get("has_video", True)
+            img.config(image=self.gimgs.get(iid) or (self.ph_tile_a if audio else self.ph_tile))
+        return t
+
+    def _tile_click(self, iid, e):
+        if not self.tree.exists(iid):
+            return "break"
+        cmd = bool(e.state & 0x0008) or bool(e.state & 0x0004)       # ⌘ (or Ctrl)
+        shift = bool(e.state & 0x0001)
+        sel = list(self.tree.selection())
+        if shift and self._anchor in self._order:
+            a, b = sorted((self._order.index(self._anchor), self._order.index(iid)))
+            self.tree.selection_set(self._order[a:b + 1])
+        elif cmd:
+            if iid in sel:
+                self.tree.selection_remove(iid)
+            else:
+                self.tree.selection_add(iid)
+            self._anchor = iid
+        else:
+            self.tree.selection_set((iid,))
+            self._anchor = iid
+        return "break"
+
+    def _tile_text(self, iid):
+        c = self.items[iid]
+        t = self.tiles[iid]
+        t["name"].config(text=c["name"] if len(c["name"]) <= 60 else c["name"][:57] + "…")
+        bits = [human_len(c.get("duration", 0)), c.get("res", ""), c.get("category", "")]
+        if c.get("dup"):
+            bits.append("DUP best" if c.get("dup_keep") else "DUP extra")
+        t["sub"].config(text="  •  ".join(b for b in bits if b),
+                        foreground="#ff6b5e" if c.get("dup") and not c.get("dup_keep") else "#a0a0a8")
+
+    def _paint_tiles(self):
+        sel = set(self.tree.selection())
+        for iid, t in self.tiles.items():
+            on = iid in sel
+            if t["sel"] == on:
+                continue
+            t["sel"] = on
+            col = TILE_SEL if on else TILE_BG
+            for w in ("frame", "img", "name", "sub"):
+                t[w].config(background=col)
+        n = len(self._order)
+        self.count_var.set(f"{len(sel)} of {n} selected" if n else "")
+
+    def _layout_tiles(self, force=False):
+        if self.view_var.get() != "grid":
+            return
+        w = max(1, self.gcanvas.winfo_width())
+        cols = max(1, w // (TILE[0] + 16))
+        if cols == self._cols and not force:
+            return
+        self._cols = cols
+        for n, iid in enumerate(self._order):
+            t = self.tiles.get(iid)
+            if t:
+                t["frame"].grid(row=n // cols, column=n % cols, padx=4, pady=4, sticky="n")
+
+    def _sync_grid(self, order):
+        """Show tiles for exactly these clips, in this order."""
+        keep = set(order)
+        for iid in list(self.tiles):
+            if iid not in self.items:
+                self.tiles.pop(iid)["frame"].destroy()
+                self.gimgs.pop(iid, None)
+            elif iid not in keep:
+                self.tiles[iid]["frame"].grid_forget()
+        self._order = list(order)
+        for iid in order:
+            self._tile_for(iid)
+            self._tile_text(iid)
+        self._layout_tiles(force=True)
+        self._paint_tiles()
+
+    def _set_tile_image(self, iid, thumb):
+        if not Image or iid not in self.items:
+            return
+        try:
+            im = Image.open(thumb).convert("RGB").resize(TILE, Image.LANCZOS)
+            self.gimgs[iid] = ImageTk.PhotoImage(im)
+        except Exception:  # noqa: BLE001
+            return
+        t = self.tiles.get(iid)
+        if t:
+            t["img"].config(image=self.gimgs[iid])
+
+    def _select_all(self):
+        kids = self.tree.get_children()
+        self.tree.selection_set(kids)
 
     # ---------- buttons ----------
     def _open_clips(self):
