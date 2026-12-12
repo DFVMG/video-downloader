@@ -2,7 +2,7 @@ name: Build Mac app
 
 on:
   push:
-    branches: [main]
+    branches: [main, plugins]
   workflow_dispatch:
 
 permissions:
@@ -10,7 +10,7 @@ permissions:
 
 # A newer push replaces a build that is still waiting or running
 concurrency:
-  group: mac-build
+  group: mac-build-${{ github.ref }}
   cancel-in-progress: true
 
 jobs:
@@ -40,7 +40,7 @@ jobs:
           python -m pip install libtorrent
 
       - name: Torrent engine self-test (before packaging)
-        run: python torrent_tab.py
+        run: python -m media_kit.torrents.torrent_tab
 
       - name: Make icon
         run: python make_icon.py
@@ -113,7 +113,7 @@ jobs:
         run: |
           set -uo pipefail
           if [ "$(uname -m)" = arm64 ]; then T=arm64-apple-macos11; else T=x86_64-apple-macos11; fi
-          if swiftc -O -target "$T" -o clip_vision clip_vision.swift; then
+          if swiftc -O -target "$T" -o clip_vision media_kit/sorter/clip_vision.swift; then
             ./clip_vision version
             ffmpeg_bin="$PWD/ffmpeg"
             "$ffmpeg_bin" -y -loglevel error -f lavfi -i "testsrc2=size=640x360" -frames:v 1 t.jpg
@@ -127,16 +127,16 @@ jobs:
 
       - name: Sort tab self-test (before packaging)
         run: |
-          python sort_tab.py --selftest "$PWD/ffmpeg"
-          python music.py
+          python -m media_kit.sorter.sort_tab --selftest "$PWD/ffmpeg"
+          python -m media_kit.sorter.music
 
       - name: Upscaler self-test (before packaging)
         run: |
-          python upscale_tab.py --selftest "$PWD/ffmpeg"
+          python -m media_kit.upscaler.upscale_tab --selftest "$PWD/ffmpeg"
 
       - name: Test-encode every format/codec combination
         run: |
-          python convert_tab.py --matrix "$PWD/ffmpeg" codec_support.json codec-test-results.txt
+          python -m media_kit.converter.convert_tab --matrix "$PWD/ffmpeg" codec_support.json codec-test-results.txt
 
       - name: Stamp build number
         run: |
@@ -165,22 +165,12 @@ jobs:
             --collect-all yt_dlp_ejs \
             --collect-all libtorrent \
             --collect-all curl_cffi \
-            --hidden-import torrent_tab \
-            --hidden-import convert_tab \
+            --collect-submodules media_kit \
             --add-data "codec_support.json:." \
             --add-data "build_info.json:." \
-            --hidden-import app_update \
-            --hidden-import pdf_export \
-            --hidden-import clips_tab \
-            --hidden-import inline_player \
-            --hidden-import audio_meter \
-            --hidden-import upscale_tab \
-            --hidden-import cleanup \
-            --hidden-import sort_tab \
-            --hidden-import music \
             ${AI_ARGS[@]+"${AI_ARGS[@]}"} \
             --collect-data certifi \
-            video_downloader.py
+            video_app.py
           codesign --force --deep --sign - "dist/#1 Video App.app"
 
       - name: Self-test inside the packaged app
@@ -256,9 +246,12 @@ jobs:
       - name: Publish release
         uses: softprops/action-gh-release@v2
         with:
-          tag_name: build-${{ github.run_number }}
-          name: "#1 Video App (build ${{ github.run_number }})"
-          make_latest: true
+          # main publishes the real release; the plugins branch publishes a test
+          # pre-release that installed apps never auto-update to
+          tag_name: ${{ github.ref_name == 'main' && format('build-{0}', github.run_number) || format('plugins-test-{0}', github.run_number) }}
+          name: ${{ github.ref_name == 'main' && format('#1 Video App (build {0})', github.run_number) || format('#1 Video App - plugins test (build {0})', github.run_number) }}
+          prerelease: ${{ github.ref_name != 'main' }}
+          make_latest: ${{ github.ref_name == 'main' }}
           files: |
             Video-Downloader-Mac.zip
             codec-test-results.txt
@@ -276,6 +269,7 @@ jobs:
     # End-to-end test of the app's update button against the release just published.
     # Runs after publishing, so a busy Mac queue here never holds up a release.
     needs: release
+    if: ${{ github.ref_name == 'main' }}
     runs-on: macos-latest
     continue-on-error: true
     timeout-minutes: 30

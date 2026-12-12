@@ -43,7 +43,7 @@ V=".venv/bin/python"
 "$V" -m pip install -q -U pip
 "$V" -m pip install -q -U pyinstaller "yt-dlp[default,curl-cffi]" pillow certifi libtorrent
 echo "yt-dlp $("$V" -m yt_dlp --version)"
-"$V" torrent_tab.py || fail "the torrent engine didn't pass its self-test."
+"$V" -m media_kit.torrents.torrent_tab || fail "the torrent engine didn't pass its self-test."
 "$V" make_icon.py
 
 # --- ffmpeg (self-contained build, bundled inside the app) --------------------
@@ -61,13 +61,13 @@ fi
 
 # --- Codec test (so the Convert tab only offers combinations that work) -------
 say "Test-encoding every format/codec combination (2-3 minutes)…"
-"$V" convert_tab.py --matrix "$PWD/ffmpeg" codec_support.json codec-test-results.txt >/dev/null \
+"$V" -m media_kit.converter.convert_tab --matrix "$PWD/ffmpeg" codec_support.json codec-test-results.txt >/dev/null \
   || fail "core codecs failed - see codec-test-results.txt"
 sed -n 2p codec-test-results.txt
 
 say "Building the on-device recognition helper…"
 if [ "$ARCH" = arm64 ]; then T=arm64-apple-macos11; else T=x86_64-apple-macos11; fi
-swiftc -O -target "$T" -o clip_vision clip_vision.swift && ./clip_vision version || rm -f clip_vision
+swiftc -O -target "$T" -o clip_vision media_kit/sorter/clip_vision.swift && ./clip_vision version || rm -f clip_vision
 
 echo "{\"build\": $LOCAL_BUILD, \"repo\": \"DFVMG/video-downloader\"}" > build_info.json
 
@@ -87,22 +87,12 @@ rm -rf build dist
   --collect-all yt_dlp_ejs \
   --collect-all libtorrent \
   --collect-all curl_cffi \
-  --hidden-import torrent_tab \
-  --hidden-import convert_tab \
-  --hidden-import app_update \
-  --hidden-import pdf_export \
-  --hidden-import clips_tab \
-  --hidden-import inline_player \
-  --hidden-import audio_meter \
-  --hidden-import upscale_tab \
-  --hidden-import cleanup \
-  --hidden-import sort_tab \
-  --hidden-import music \
+  --collect-submodules media_kit \
   $( [ -x clip_vision ] && echo --add-binary clip_vision:. ) \
   --add-data "codec_support.json:." \
   --add-data "build_info.json:." \
   --collect-data certifi \
-  video_downloader.py
+  video_app.py
 codesign --force --deep --sign - "dist/$APP_NAME.app"
 
 say "Self-test of the finished app…"
