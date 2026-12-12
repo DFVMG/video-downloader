@@ -102,6 +102,21 @@ jobs:
             echo "AI upscaler not available - the app will offer Standard only"; rm -rf realesrgan
           fi
 
+      - name: Get fpcalc (recognises songs by their sound, optional)
+        continue-on-error: true
+        run: |
+          set -uo pipefail
+          URL=$(curl -fsSL -H "Authorization: Bearer ${{ github.token }}" \
+            https://api.github.com/repos/acoustid/chromaprint/releases/latest \
+            | python -c "import json,sys; a=[x['browser_download_url'] for x in json.load(sys.stdin)['assets'] if 'fpcalc' in x['name'] and 'macos' in x['name']]; print((sorted(a, key=lambda u: 'universal' not in u) or [''])[0])")
+          echo "fpcalc: $URL"
+          if [ -n "$URL" ]; then
+            curl -fsSL --retry 3 -o fp.tgz "$URL" && mkdir -p x_fp && tar -xzf fp.tgz -C x_fp
+            F=$(find x_fp -type f -name fpcalc | head -1)
+            [ -n "$F" ] && cp "$F" fpcalc && chmod +x fpcalc && ./fpcalc -version || rm -f fpcalc
+          fi
+          ./ffmpeg -hide_banner -muxers 2>/dev/null | grep -i chromaprint || echo "ffmpeg has no chromaprint muxer"
+
       - name: Build the on-device recognition helper (Sort tab)
         continue-on-error: true
         run: |
@@ -122,6 +137,7 @@ jobs:
       - name: Sort tab self-test (before packaging)
         run: |
           python sort_tab.py --selftest "$PWD/ffmpeg"
+          python music.py
 
       - name: Upscaler self-test (before packaging)
         run: |
@@ -141,6 +157,7 @@ jobs:
           set -euo pipefail
           AI_ARGS=()
           if [ -x clip_vision ]; then AI_ARGS+=(--add-binary "clip_vision:."); fi
+          if [ -x fpcalc ]; then AI_ARGS+=(--add-binary "fpcalc:."); fi
           if [ -x realesrgan/realesrgan-ncnn-vulkan ]; then
             AI_ARGS+=(--add-binary "realesrgan/realesrgan-ncnn-vulkan:realesrgan" --add-data "realesrgan/models:realesrgan/models")
           fi
@@ -169,6 +186,7 @@ jobs:
             --hidden-import upscale_tab \
             --hidden-import cleanup \
             --hidden-import sort_tab \
+            --hidden-import music \
             ${AI_ARGS[@]+"${AI_ARGS[@]}"} \
             --collect-data certifi \
             video_downloader.py

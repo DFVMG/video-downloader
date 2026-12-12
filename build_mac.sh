@@ -97,6 +97,7 @@ rm -rf build dist
   --hidden-import upscale_tab \
   --hidden-import cleanup \
   --hidden-import sort_tab \
+  --hidden-import music \
   $( [ -x clip_vision ] && echo --add-binary clip_vision:. ) \
   --add-data "codec_support.json:." \
   --add-data "build_info.json:." \

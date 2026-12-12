@@ -121,6 +121,9 @@ def record_download(info: dict, page_url: str = ""):
         "uploader": info.get("uploader") or info.get("channel") or info.get("creator") or "",
         "title": info.get("title") or "",
         "uploaded": info.get("upload_date") or "",
+        "artist": info.get("artist") or "",
+        "track": info.get("track") or "",
+        "release_year": info.get("release_year") or "",
         "when": time.time(),
     }
     if entry["site"] in ("Generic", "HTML5MediaEmbed", ""):
@@ -176,7 +179,9 @@ def find_source(path: str, tags: dict, sources: dict | None = None) -> dict:
     if hit:
         return {"url": hit.get("url", ""), "site": hit.get("site", ""),
                 "uploader": hit.get("uploader", ""), "title": hit.get("title", ""),
-                "uploaded": hit.get("uploaded", ""), "how": "downloaded with this app"}
+                "uploaded": hit.get("uploaded", ""), "how": "downloaded with this app",
+                "artist": hit.get("artist", ""), "track": hit.get("track", ""),
+                "release_year": hit.get("release_year", "")}
     for key in ("purl", "comment", "description", "url", "website"):
         m = re.search(r"https?://\S+", str(tags.get(key, "")))
         if m:
@@ -989,6 +994,7 @@ class SortTab:
         ttk.Label(namef, text="Name:").pack(side="left")
         ttk.Button(namef, text="Name selected clips…", command=self._name_selected).pack(side="left", padx=4)
         ttk.Button(namef, text="Find names in titles…", command=self._names_from_titles).pack(side="left")
+        ttk.Button(namef, text="Identify music…", command=self._identify_music).pack(side="left", padx=4)
         ttk.Label(namef, text="  a folder per name, files renamed Name_01, Name_02 …",
                   foreground="#888").pack(side="left")
         srt.columnconfigure(3, weight=1)
@@ -1523,6 +1529,155 @@ class SortTab:
         win.transient(self.parent.winfo_toplevel())
         win.grab_set()
         box.focus_set()
+
+    def _identify_music(self):
+        if self.busy:
+            messagebox.showinfo("Identify music", "Wait for identifying to finish first.")
+            return
+        clips = self._selected() if self.which_var.get() == "sel" else self._shown()
+        clips = [c for c in clips if c.get("has_audio")]
+        if not clips:
+            messagebox.showinfo("Identify music", "Click Identify clips first - only clips with sound "
+                                "are used." if not self.items else "None of these clips have sound.")
+            return
+        import music
+        win = tk.Toplevel(self.parent)
+        win.title("Identify music")
+        win.geometry("900x560")
+        ttk.Label(win, text=f"Band, song and year for {len(clips)} clip{'s' if len(clips) != 1 else ''}",
+                  font=("TkDefaultFont", 13, "bold")).pack(anchor="w", padx=10, pady=(10, 2))
+        ttk.Label(win, text="Uses what the site said, the file's tags and its title, then looks up the "
+                            "release year on MusicBrainz. With an AcoustID key it also recognises songs "
+                            "by their sound.", foreground="#666", wraplength=860, justify="left"
+                  ).pack(anchor="w", padx=10)
+        opts = ttk.Frame(win)
+        opts.pack(fill="x", padx=10, pady=6)
+        ttk.Label(opts, text="AcoustID key (optional):").pack(side="left")
+        key_var = tk.StringVar(value=self.load_setting("acoustid_key", ""))
+        ttk.Entry(opts, textvariable=key_var, width=16).pack(side="left", padx=4)
+        ttk.Button(opts, text="Get a free key", command=lambda: subprocess.Popen(
+            ["open", "https://acoustid.org/new-application"])).pack(side="left")
+        band_var = tk.BooleanVar(value=self.load_setting("music_band_folders", True))
+        ttk.Checkbutton(opts, text="Put each band in its own folder", variable=band_var).pack(side="left", padx=12)
+        cols = ("new", "how")
+        tv = ttk.Treeview(win, columns=cols, show="tree headings", selectmode="extended")
+        tv.heading("#0", text="Now")
+        tv.heading("new", text="New name")
+        tv.heading("how", text="Found")
+        tv.column("#0", width=280)
+        tv.column("new", width=360)
+        tv.column("how", width=200)
+        tv.pack(fill="both", expand=True, padx=10)
+        tv.tag_configure("miss", foreground="#999")
+        bar = ttk.Frame(win)
+        bar.pack(fill="x", padx=10, pady=10)
+        note = ttk.Label(bar, text="Click Look up to start. Nothing is renamed until you click Rename.",
+                         foreground="#666")
+        note.pack(side="left")
+        state = {"found": {}, "gen": 0}
+        helper_fp = music.find_fpcalc(self.ffmpeg)
+
+        def lookup():
+            key = key_var.get().strip()
+            self.save_setting("acoustid_key", key)
+            state["gen"] += 1
+            gen = state["gen"]
+            state["found"] = {}
+            tv.delete(*tv.get_children())
+            for n, c in enumerate(clips):
+                tv.insert("", "end", iid=f"m{n}", text=c["name"], values=("…", ""))
+            look_btn.config(state="disabled")
+            ren_btn.config(state="disabled")
+            q = queue.Queue()
+
+            def work():
+                for n, c in enumerate(clips):
+                    if gen != state["gen"]:
+                        return
+                    try:
+                        info = music.identify_music(c, self.ffmpeg, key, helper_fp)
+                    except Exception as e:  # noqa: BLE001
+                        info = {"artist": "", "title": "", "year": "", "how": f"error: {e}"}
+                    q.put((n, info))
+                q.put(None)
+
+            def pump():
+                if gen != state["gen"]:
+                    return
+                try:
+                    while True:
+                        m = q.get_nowait()
+                        if m is None:
+                            look_btn.config(state="normal")
+                            ok = len(state["found"])
+                            note.config(text=f"Found {ok} of {len(clips)}. Uncheck any you don't want by "
+                                             "selecting them and pressing Delete.")
+                            ren_btn.config(state="normal" if ok else "disabled")
+                            return
+                        n, info = m
+                        c = clips[n]
+                        if info.get("artist") and info.get("title"):
+                            new = music.music_name(info, os.path.splitext(c["name"])[1].lower())
+                            state["found"][f"m{n}"] = (c, info, new)
+                            tv.item(f"m{n}", values=(new, info.get("how", "")))
+                        else:
+                            tv.item(f"m{n}", values=("(not found - left as is)", info.get("error", "")),
+                                    tags=("miss",))
+                        note.config(text=f"Looking up… {n + 1} of {len(clips)}")
+                except queue.Empty:
+                    pass
+                win.after(150, pump)
+            threading.Thread(target=work, daemon=True).start()
+            pump()
+
+        def drop(event=None):
+            for iid in tv.selection():
+                state["found"].pop(iid, None)
+                tv.item(iid, values=("(skipped)", ""), tags=("miss",))
+
+        def rename():
+            self.save_setting("music_band_folders", band_var.get())
+            base = self.dest_var.get().strip() or os.path.join(self.folder_var.get(), "Sorted")
+            plan, taken = [], set()
+            for iid, (c, info, new) in state["found"].items():
+                if band_var.get():
+                    folder = os.path.join(base, safe_folder_name(info["artist"]))
+                else:
+                    folder = os.path.dirname(c["path"])
+                stem, ext = os.path.splitext(new)
+                to, k = os.path.join(folder, new), 2
+                while (to in taken or os.path.exists(to)) and os.path.abspath(to) != os.path.abspath(c["path"]):
+                    to = os.path.join(folder, f"{stem} ({k}){ext}")
+                    k += 1
+                if os.path.abspath(to) != os.path.abspath(c["path"]):
+                    taken.add(to)
+                    plan.append((c["path"], to))
+            if not plan:
+                win.destroy()
+                return
+            if band_var.get():
+                self.dest_var.set(base)
+                self.save_setting("sort_dest", base)
+            root = base if band_var.get() else None
+            state["gen"] += 1
+
+            def work():
+                done, failed = do_sort(plan, False, lambda i, n: self.msgs.put(("sortprog", self.gen, i, n)),
+                                       root=root)
+                self.msgs.put(("sorted", self.gen, done, failed, False,
+                               base if band_var.get() else "the same folders"))
+            threading.Thread(target=work, daemon=True).start()
+            win.destroy()
+
+        tv.bind("<Delete>", drop)
+        tv.bind("<BackSpace>", drop)
+        ttk.Button(bar, text="Cancel", command=lambda: (state.update(gen=state["gen"] + 1), win.destroy())
+                   ).pack(side="right")
+        ren_btn = ttk.Button(bar, text="Rename", command=rename, state="disabled")
+        ren_btn.pack(side="right", padx=6)
+        look_btn = ttk.Button(bar, text="Look up", command=lookup)
+        look_btn.pack(side="right")
+        win.transient(self.parent.winfo_toplevel())
 
     def _after_sort(self, done, failed, copy, dest):
         if not copy:
