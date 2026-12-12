@@ -966,7 +966,7 @@ def _words(t: str) -> list[str]:
 def folder_hint(c: dict) -> str:
     """The clip's folder name, when it looks like a person's name the user filed it under."""
     f = os.path.basename(os.path.dirname(c.get("path", "")))
-    if not f or GENERIC_FOLDERS.match(f) or re.search(r"\d", f) or not 1 <= len(f.split()) <= 4:
+    if not f or len(f) < 3 or GENERIC_FOLDERS.match(f) or re.search(r"\d", f) or not 1 <= len(f.split()) <= 4:
         return ""
     return " ".join(w[:1].upper() + w[1:] for w in f.split()) if f == f.lower() else f
 
@@ -1049,7 +1049,8 @@ def suggest_names(clips: list[dict], limit: int = 60) -> list[tuple[str, int]]:
 GENERIC_FOLDERS = re.compile(
     r"(?i)^(?:sorted|other|unknown.*|audio only|no .*|has .*|silent|music|speech|landscape|portrait.*|square|"
     r"\d{4}(?:-\d{2}.*)?|\d+p|4k|8k|low .*|under .*|over .*|\d+ - \d+ .*|duplicates.*|not looked at|"
-    r"[a-z0-9]{2,5}|new folder|untitled folder|downloads|movies|videos|clips|music & concerts|"
+    r"[a-z0-9]{2,5}|new folder|untitled folder.*|downloads|movies|videos|clips|music & concerts|sample clips|"
+    r"desktop|documents|my clips|my videos|to sort|unsorted|misc|temp|tmp|backup|back up|.*back ?up.*|"
     r"people|animals & pets|vehicles|games|screen & text|sports & fitness|food & cooking|"
     r"nature & outdoors|city & buildings|group \(2\+\)|1 person)$")
 
@@ -1165,10 +1166,29 @@ def clip_title(c: dict) -> str:
     return stem
 
 
+def clip_performer(c: dict) -> str:
+    """The performer for a clip: from its metadata or download info, else its folder's name."""
+    for who in list((c.get("source") or {}).get("cast") or []) + meta_performers(c):
+        if who:
+            return who
+    return folder_hint(c)
+
+
+def titled_with_performer(c: dict) -> str:
+    """The clip's title, with the performer put in front when the title doesn't already name them."""
+    title = clip_title(c)
+    who = clip_performer(c)
+    if who:
+        flat = re.sub(r"[^0-9a-z]+", "", title.lower())
+        if re.sub(r"[^0-9a-z]+", "", who.lower()) not in flat:
+            title = f"{who} - {title}"
+    return title
+
+
 def details_name(c: dict) -> str:
-    """'Title_720p_28m.mp4'"""
+    """'Performer - Title_720p_28m.mp4' (performer only added when the title doesn't name them)"""
     ext = os.path.splitext(c["name"])[1].lower()
-    parts = [clip_title(c), quality_label(c.get("width", 0), c.get("height", 0)) if c.get("has_video") else "",
+    parts = [titled_with_performer(c), quality_label(c.get("width", 0), c.get("height", 0)) if c.get("has_video") else "",
              length_label(c.get("duration", 0))]
     return "_".join(p for p in parts if p) + ext
 
@@ -1222,7 +1242,7 @@ def describe(c: dict) -> str:
     if c.get("text"):
         L.append("Text on screen:  " + " | ".join(c["text"][:8]))
     if c.get("has_video") and not c.get("looked"):
-        L.append("(Not looked inside - tick 'Look inside' and click Identify clips to tag what's in it.)")
+        L.append("(Not looked inside - tick 'Look inside' and click Update clips to tag what's in it.)")
     mp = meta_performers(c)
     if mp:
         L.append("Performers in the file's info:  " + ", ".join(mp))
@@ -1333,7 +1353,7 @@ class SortTab:
         prog.grid(row=1, column=0, sticky="ew", padx=10, pady=(2, 4))
         style = ttk.Style()
         style.configure("Go.TButton", font=("TkDefaultFont", 13, "bold"))
-        self.go_btn = ttk.Button(prog, text="▶  Identify clips", style="Go.TButton", command=self.start)
+        self.go_btn = ttk.Button(prog, text="▶  Update clips", style="Go.TButton", command=self.update_clips)
         self.go_btn.pack(side="left")
         self.stop_btn = ttk.Button(prog, text="Stop", command=self.stop, state="disabled")
         self.stop_btn.pack(side="left", padx=(4, 8))
@@ -1500,8 +1520,7 @@ class SortTab:
         ttk.Button(namef, text="Name selected clips…", command=self._name_selected).pack(side="left", padx=4)
         ttk.Button(namef, text="Find names in titles…", command=self._names_from_titles).pack(side="left")
         ttk.Button(namef, text="Identify music…", command=self._identify_music).pack(side="left", padx=4)
-        ttk.Button(namef, text="Rename from details…", command=self._rename_details).pack(side="left")
-        ttk.Label(namef, text="  Title_720p_28m",
+        ttk.Label(namef, text="  ▶ Update clips renames them  Performer - Title_720p_28m",
                   foreground="#888").pack(side="left")
         srt.columnconfigure(3, weight=1)
 
@@ -1590,10 +1609,10 @@ class SortTab:
             self._then = then
         folder = self.folder_var.get()
         if not os.path.isdir(folder):
-            messagebox.showerror("Identify clips", "That folder doesn't exist.")
+            messagebox.showerror("Update clips", "That folder doesn't exist.")
             return
         if not self.ffmpeg or not self.ffprobe:
-            messagebox.showerror("Identify clips", "ffmpeg is missing, so clips can't be read.")
+            messagebox.showerror("Update clips", "ffmpeg is missing, so clips can't be read.")
             return
         self.save_setting("sort_folder", folder)
         self.gen += 1
@@ -2106,7 +2125,7 @@ class SortTab:
         ids = [i for i in self.tree.get_children()
                if self.items[i].get("dup") and not self.items[i].get("dup_keep")]
         if not ids:
-            self.status_var.set("No extra copies found." if self.items else "Identify clips first.")
+            self.status_var.set("No extra copies found." if self.items else "Click Update clips first.")
             return
         self.tree.selection_set(ids)
         self.tree.see(ids[0])
@@ -2118,7 +2137,7 @@ class SortTab:
         extras = [c for c in self.items.values() if c.get("dup") and not c.get("dup_keep")]
         if not extras:
             messagebox.showinfo("Duplicates", "No extra copies found." if self.items else
-                                "Click Identify clips first.")
+                                "Click Update clips first.")
             return
         total = sum(c["size"] for c in extras)
         names = "\n".join("•  " + c["name"] for c in extras[:10]) + ("\n…" if len(extras) > 10 else "")
@@ -2151,7 +2170,7 @@ class SortTab:
             return
         clips = self._selected() if self.which_var.get() == "sel" else self._shown()
         if not clips:
-            messagebox.showinfo("Sort", "Click Identify clips first." if not self.items else
+            messagebox.showinfo("Sort", "Click Update clips first." if not self.items else
                                 "There are no clips to sort (check Show and Search).")
             return
         dest = self.dest_var.get().strip() or os.path.join(self.folder_var.get(), "Sorted")
@@ -2266,6 +2285,18 @@ class SortTab:
         win.transient(self.parent.winfo_toplevel())
         win.grab_set()
 
+    def update_clips(self):
+        """The big button: read every clip's details, then offer to rename them
+        Performer - Title_Quality_Minutes (a preview comes first; nothing changes until you agree)."""
+        if self.busy:
+            self._then = self._rename_details
+            self.status_var.set("Still reading the clips - the rename preview opens when that's done.")
+            return
+        if self.items and not any(c.get("pending") for c in self.items.values()):
+            self._rename_details()
+        else:
+            self.start(then=self._rename_details)
+
     def _rename_details(self):
         """Rename the selected clips Title_Quality_Length, in their own folders."""
         if not self._need_items(self._rename_details):
@@ -2280,15 +2311,16 @@ class SortTab:
             return
         self._confirm_plan(f"Rename {len(plan)} clip{'s' if len(plan) != 1 else ''} from their details", plan,
                            None, "the same folders",
-                           note="Title (from the site or the file), picture quality (720p, 1080p, 2K, 4K) and "
-                                "length.  They stay in the same folder.")
+                           note="Title (from the site or the file) - with the performer in front when the title "
+                                "doesn't name them (from the metadata, else the folder's name) - then quality "
+                                "(720p, 1080p, 2K, 4K) and length in minutes.  They stay in the same folder.")
 
     def _names_from_titles(self):
         if not self._need_items(self._names_from_titles):
             return
         clips = self._selected() if self.which_var.get() == "sel" else self._shown()
         if not clips:
-            messagebox.showinfo("Find names", "Click Identify clips first.")
+            messagebox.showinfo("Find names", "Click Update clips first.")
             return
         win = tk.Toplevel(self.parent)
         win.title("Find names in titles")
@@ -2500,7 +2532,7 @@ class SortTab:
         clips = self._selected() if self.which_var.get() == "sel" else self._shown()
         clips = [c for c in clips if c.get("has_audio")]
         if not clips:
-            messagebox.showinfo("Identify music", "Click Identify clips first - only clips with sound "
+            messagebox.showinfo("Identify music", "Click Update clips first - only clips with sound "
                                 "are used." if not self.items else "None of these clips have sound.")
             return
         import music
@@ -2678,7 +2710,7 @@ class SortTab:
         if failed:
             messagebox.showerror("Undo last sort", "Some couldn't be undone:\n" + "\n".join(failed[:10]))
         self.status_var.set(f"Undid the sort for {done} clip{'s' if done != 1 else ''}. "
-                            "Click Identify clips to refresh the list.")
+                            "Click Update clips to refresh the list.")
         if self.on_sorted:
             self.on_sorted()
 
@@ -2768,6 +2800,13 @@ def selftest(ffmpeg: str) -> int:
           "width": 1280, "height": 720, "duration": 1704.2, "has_video": True}
     dc["source"] = find_source("/x/" + dc["name"], {}, {})
     again2 = dict(dc, name=details_name(dc), source={})
+    hq = {"name": "EPORNER.COM - [GtBAsrdaOMi] Hqcollect 6216 (1080).mp4", "width": 1920, "height": 1080,
+          "duration": 3108, "has_video": True}
+    hq["path"] = "/x/baby cakes/" + hq["name"]
+    hq["source"] = find_source(hq["path"], {}, {})
+    dc["path"] = "/x/baby cakes/" + dc["name"]
+    checks["performer from folder"] = details_name(hq) == "Baby Cakes - Hqcollect 6216_1080p_51m.mp4" \
+        and details_name(dc) == "Baby Cakes Bounces On A Big Ball_720p_28m.mp4"
     checks["rename from details"] = details_name(dc) == "Baby Cakes Bounces On A Big Ball_720p_28m.mp4" \
         and details_name(again2) == details_name(dc) and quality_label(2560, 1440) == "2K" \
         and quality_label(3840, 2160) == "4K" and length_label(3912) == "65m" and length_label(20) == "1m"
