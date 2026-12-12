@@ -32,10 +32,13 @@ APP_SUPPORT = os.path.expanduser("~/Library/Application Support/Video Downloader
 THUMB_DIR = os.path.join(APP_SUPPORT, "thumbnails")
 DEFAULT_FOLDER = os.path.join(os.path.expanduser("~"), "Downloads")
 
-VIDEO_EXT = {".mp4", ".mkv", ".webm", ".mov", ".m4v", ".avi", ".ts", ".mpg", ".mpeg", ".flv",
-             ".wmv", ".ogv", ".3gp", ".gif", ".apng"}
-AUDIO_EXT = {".mp3", ".m4a", ".aac", ".flac", ".wav", ".aiff", ".ogg", ".opus", ".wma",
-             ".ac3", ".wv", ".mka", ".spx"}
+# Every format the app downloads or converts to, plus other common ones
+VIDEO_EXT = {".mp4", ".mkv", ".webm", ".mov", ".m4v", ".avi", ".ts", ".mts", ".m2ts", ".mpg", ".mpeg",
+             ".m2v", ".vob", ".flv", ".f4v", ".wmv", ".asf", ".ogv", ".3gp", ".3g2", ".gif", ".apng",
+             ".webp", ".mxf", ".dv", ".divx", ".rm", ".rmvb", ".mod", ".tod", ".y4m", ".nut"}
+AUDIO_EXT = {".mp3", ".m4a", ".m4b", ".aac", ".flac", ".wav", ".aiff", ".aif", ".caf", ".ogg", ".oga",
+             ".opus", ".wma", ".ac3", ".eac3", ".dts", ".mp2", ".wv", ".mka", ".spx", ".ape", ".amr",
+             ".au", ".tta"}
 QUICKTIME_OK = {".mp4", ".mov", ".m4v", ".mp3", ".m4a", ".aac", ".wav", ".aiff"}
 SMALL, LARGE = (112, 63), (560, 315)       # list thumbnail, viewer
 MAX_FILES = 3000

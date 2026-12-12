@@ -845,6 +845,20 @@ def match_names(clips: list[dict], names: list[str]) -> tuple[dict, list[dict]]:
     return out, left
 
 
+def files_to_clips(paths) -> list[dict]:
+    out = []
+    for p in paths:
+        try:
+            st = os.stat(p)
+        except OSError:
+            continue
+        if st.st_size:
+            out.append({"path": p, "name": os.path.basename(p), "size": st.st_size, "mtime": st.st_mtime,
+                        "audio_only": os.path.splitext(p)[1].lower() in clips_tab.AUDIO_EXT})
+    out.sort(key=lambda c: c["name"].lower())
+    return out
+
+
 def find_helper(ffmpeg: str | None) -> str | None:
     here = [os.path.dirname(ffmpeg)] if ffmpeg else []
     if getattr(sys, "_MEIPASS", None):
@@ -924,7 +938,8 @@ def describe(c: dict) -> str:
 
 # ================================================================ the tab
 GRID_BG, TILE_BG, TILE_SEL = "#1c1c1e", "#2c2c2e", "#0a64d8"
-TILE = (192, 108)
+TILE = (192, 108)          # starting size; resized so 5 fit across
+PER_ROW = 5
 
 
 class SortTab:
@@ -956,8 +971,9 @@ class SortTab:
     # ---------- UI ----------
     def _build(self):
         f = self.parent
-        self.ph_tile = ImageTk.PhotoImage(clips_tab.placeholder(TILE, False)) if Image else None
-        self.ph_tile_a = ImageTk.PhotoImage(clips_tab.placeholder(TILE, True)) if Image else None
+        self.tile_w = TILE[0]
+        self.gpaths: dict[str, str] = {}
+        self._make_placeholders()
         f.columnconfigure(0, weight=1)
         f.rowconfigure(2, weight=1)
         pad = {"padx": 10, "pady": 4}
@@ -971,7 +987,8 @@ class SortTab:
         fe = ttk.Entry(top, textvariable=self.folder_var, width=30)
         fe.pack(side="left", padx=4, fill="x", expand=True)
         fe.bind("<Return>", lambda e: self.start())
-        ttk.Button(top, text="Choose…", command=self._choose).pack(side="left")
+        ttk.Button(top, text="Choose clips…", command=self._choose).pack(side="left")
+        ttk.Button(top, text="Whole folder…", command=self._choose_folder).pack(side="left", padx=(4, 0))
         self.sub_var = tk.BooleanVar(value=self.load_setting("sort_subfolders", True))
         ttk.Checkbutton(top, text="Include subfolders", variable=self.sub_var,
                         command=lambda: self.save_setting("sort_subfolders", self.sub_var.get())
@@ -1056,7 +1073,7 @@ class SortTab:
         self.ginner = tk.Frame(self.gcanvas, background=GRID_BG)
         self.gcanvas.create_window(0, 0, window=self.ginner, anchor="nw")
         self.ginner.bind("<Configure>", lambda e: self.gcanvas.configure(scrollregion=self.gcanvas.bbox("all")))
-        self.gcanvas.bind("<Configure>", lambda e: self._layout_tiles())
+        self.gcanvas.bind("<Configure>", lambda e: self._relayout_soon())
         for w in (self.gcanvas, self.ginner):
             w.bind("<MouseWheel>", self._grid_wheel)
             w.bind("<Button-1>", lambda e: self.tree.selection_set(()))
@@ -1067,7 +1084,7 @@ class SortTab:
         self._anchor = None
         self._apply_view()
 
-        self.empty = ttk.Label(lc, text="Choose a folder - its clips show up here right away.",
+        self.empty = ttk.Label(lc, text="Click Choose clips… (⌘A picks them all) or Whole folder…\nThey show up here right away.",
                                foreground="#888", justify="center")
         self.empty.place(relx=0.5, rely=0.4, anchor="center")
         self._then = None
@@ -1146,7 +1163,27 @@ class SortTab:
         self.info.config(state="disabled")
 
     def _choose(self):
-        d = filedialog.askdirectory(initialdir=self.folder_var.get() or clips_tab.DEFAULT_FOLDER)
+        """Pick clips - every video and audio file is selectable (⌘A picks them all)."""
+        exts = sorted(clips_tab.VIDEO_EXT | clips_tab.AUDIO_EXT)
+        types = [("Video and audio clips", tuple("*" + e for e in exts)),
+                 ("Video", tuple("*" + e for e in sorted(clips_tab.VIDEO_EXT))),
+                 ("Audio", tuple("*" + e for e in sorted(clips_tab.AUDIO_EXT))),
+                 ("All files", "*")]
+        paths = filedialog.askopenfilenames(title="Choose clips (⌘A selects them all)",
+                                            initialdir=self.folder_var.get() or clips_tab.DEFAULT_FOLDER,
+                                            filetypes=types)
+        paths = [p for p in (paths or ()) if os.path.splitext(p)[1].lower() in clips_tab.VIDEO_EXT
+                 | clips_tab.AUDIO_EXT]
+        if not paths:
+            return
+        folder = os.path.dirname(paths[0])
+        self.folder_var.set(folder)
+        self.save_setting("sort_folder", folder)
+        self.start(paths=paths)
+
+    def _choose_folder(self):
+        d = filedialog.askdirectory(initialdir=self.folder_var.get() or clips_tab.DEFAULT_FOLDER,
+                                    title="Choose a folder of clips")
         if d:
             self.folder_var.set(d)
             self.save_setting("sort_folder", d)
@@ -1171,11 +1208,11 @@ class SortTab:
             self.save_setting("sort_dest", d)
 
     # ---------- identifying ----------
-    def start(self, then=None):
+    def start(self, then=None, paths=None):
+        if self.busy:
+            self.stop()
         if then:
             self._then = then
-        if self.busy:
-            return
         folder = self.folder_var.get()
         if not os.path.isdir(folder):
             messagebox.showerror("Identify clips", "That folder doesn't exist.")
@@ -1194,7 +1231,7 @@ class SortTab:
         self.empty.place(relx=0.5, rely=0.4, anchor="center")
         self.status_var.set("Looking for clips…")
         threading.Thread(target=self._worker, args=(self.gen, folder, self.sub_var.get(),
-                                                    self.look_var.get()), daemon=True).start()
+                                                    self.look_var.get(), paths), daemon=True).start()
 
     def stop(self):
         self.gen += 1
@@ -1211,8 +1248,8 @@ class SortTab:
     def _cache_key(self, path, st):
         return f"{path}|{st.st_size}|{int(st.st_mtime)}"
 
-    def _worker(self, gen, folder, recursive, look):
-        found = clips_tab.scan_folder(folder, recursive)
+    def _worker(self, gen, folder, recursive, look, paths=None):
+        found = files_to_clips(paths) if paths else clips_tab.scan_folder(folder, recursive)
         self.msgs.put(("count", gen, len(found)))
         self.msgs.put(("found", gen, found))
 
@@ -1490,6 +1527,16 @@ class SortTab:
             pass
 
     # ---------- thumbnail grid ----------
+    def _tile_size(self):
+        return self.tile_w, int(self.tile_w * 9 / 16)
+
+    def _make_placeholders(self):
+        if Image:
+            self.ph_tile = ImageTk.PhotoImage(clips_tab.placeholder(self._tile_size(), False))
+            self.ph_tile_a = ImageTk.PhotoImage(clips_tab.placeholder(self._tile_size(), True))
+        else:
+            self.ph_tile = self.ph_tile_a = None
+
     def _apply_view(self):
         v = self.view_var.get()
         self.save_setting("sort_view", v)
@@ -1510,10 +1557,10 @@ class SortTab:
         if t:
             return t
         fr = tk.Frame(self.ginner, background=TILE_BG, padx=4, pady=4)
-        img = tk.Label(fr, background=TILE_BG, width=TILE[0], height=TILE[1], borderwidth=0)
+        img = tk.Label(fr, background=TILE_BG, borderwidth=0)
         img.pack()
         name = tk.Label(fr, background=TILE_BG, foreground="#f2f2f7", font=("TkDefaultFont", 11),
-                        wraplength=TILE[0], justify="left", anchor="w", width=1)
+                        wraplength=self.tile_w, justify="left", anchor="w", width=1)
         name.pack(fill="x")
         sub = tk.Label(fr, background=TILE_BG, foreground="#a0a0a8", font=("TkDefaultFont", 10),
                        anchor="w", width=1)
@@ -1575,8 +1622,14 @@ class SortTab:
     def _layout_tiles(self, force=False):
         if self.view_var.get() != "grid":
             return
-        w = max(1, self.gcanvas.winfo_width())
-        cols = max(1, w // (TILE[0] + 16))
+        w = self.gcanvas.winfo_width()
+        if w > 50:
+            tw = max(100, (w - PER_ROW * 18) // PER_ROW)
+            if abs(tw - self.tile_w) > 3:
+                self.tile_w = tw
+                self._resize_tiles()
+                force = True
+        cols = PER_ROW
         if cols == self._cols and not force:
             return
         self._cols = cols
@@ -1585,6 +1638,21 @@ class SortTab:
             if t:
                 t["frame"].grid(row=n // cols, column=n % cols, padx=4, pady=4, sticky="n")
 
+    def _relayout_soon(self):
+        if getattr(self, "_relayout_job", None):
+            self.parent.after_cancel(self._relayout_job)
+        self._relayout_job = self.parent.after(120, self._layout_tiles)
+
+    def _resize_tiles(self):
+        self._make_placeholders()
+        for iid, t in self.tiles.items():
+            t["name"].config(wraplength=self.tile_w)
+            if self.gpaths.get(iid):
+                self._set_tile_image(iid, self.gpaths[iid])
+            elif self.ph_tile:
+                audio = not self.items.get(iid, {}).get("has_video", True)
+                t["img"].config(image=self.ph_tile_a if audio else self.ph_tile)
+
     def _sync_grid(self, order):
         """Show tiles for exactly these clips, in this order."""
         keep = set(order)
@@ -1592,6 +1660,7 @@ class SortTab:
             if iid not in self.items:
                 self.tiles.pop(iid)["frame"].destroy()
                 self.gimgs.pop(iid, None)
+                self.gpaths.pop(iid, None)
             elif iid not in keep:
                 self.tiles[iid]["frame"].grid_forget()
         self._order = list(order)
@@ -1604,8 +1673,9 @@ class SortTab:
     def _set_tile_image(self, iid, thumb):
         if not Image or iid not in self.items:
             return
+        self.gpaths[iid] = thumb
         try:
-            im = Image.open(thumb).convert("RGB").resize(TILE, Image.LANCZOS)
+            im = Image.open(thumb).convert("RGB").resize(self._tile_size(), Image.LANCZOS)
             self.gimgs[iid] = ImageTk.PhotoImage(im)
         except Exception:  # noqa: BLE001
             return
