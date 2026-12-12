@@ -2280,7 +2280,7 @@ class SortTab:
         self._confirm_plan(f"Name {len(plan)} clip{'s' if len(plan) != 1 else ''} as {name}", plan, parent,
                            os.path.join(parent, name))
 
-    def _confirm_plan(self, title, plan, root, dest_label, note=None):
+    def _confirm_plan(self, title, plan, root, dest_label, note=None, ok_text="Move & rename"):
         """Show old -> new names, then move them when the user agrees."""
         win = tk.Toplevel(self.parent)
         win.title("Preview")
@@ -2308,7 +2308,7 @@ class SortTab:
             threading.Thread(target=work, daemon=True).start()
             win.destroy()
         ttk.Button(bar, text="Cancel", command=win.destroy).pack(side="right")
-        ttk.Button(bar, text="Move & rename", command=go).pack(side="right", padx=6)
+        ttk.Button(bar, text=ok_text, command=go).pack(side="right", padx=6)
         win.transient(self.parent.winfo_toplevel())
         win.grab_set()
 
@@ -2340,7 +2340,8 @@ class SortTab:
                            None, "the same folders",
                            note="Title (from the site or the file) - with the performer in front when the title "
                                 "doesn't name them (from the metadata, else the folder's name) - then quality "
-                                "(720p, 1080p, 2K, 4K) and length in minutes.  They stay in the same folder.")
+                                "(720p, 1080p, 2K, 4K) and length in minutes.  They stay in the same folder.",
+                           ok_text="Rename")
 
     def _names_from_titles(self):
         if not self._need_items(self._names_from_titles):
