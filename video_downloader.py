@@ -641,6 +641,31 @@ class DownloaderApp:
         except Exception as e:  # noqa: BLE001 - never let the upscaler break the other tabs
             ttk.Label(up, text=f"The Upscale tab couldn't start:\n{e}",
                       justify="left").pack(padx=20, pady=20, anchor="w")
+        srt = ttk.Frame(self.notebook)
+        self.notebook.add(srt, text="  Sort  ")
+        try:
+            from sort_tab import SortTab
+
+            def open_in_clips(path):
+                if getattr(self, "clips", None):
+                    self.notebook.select(clips)
+                    if os.path.isdir(path):
+                        self.clips.show_folder(path)
+                    else:
+                        self.clips.show_path(path)
+
+            def clips_folder():
+                c = getattr(self, "clips", None)
+                return c.folder_var.get() if c else self.folder_var.get()
+
+            def sorted_done():
+                if getattr(self, "clips", None):
+                    self.clips.refresh()
+            self.sorter = SortTab(srt, self.ffmpeg_path, load_setting, save_setting, open_in_clips,
+                                  clips_folder, sorted_done)
+        except Exception as e:  # noqa: BLE001 - never let the sorter break the other tabs
+            ttk.Label(srt, text=f"The Sort tab couldn't start:\n{e}",
+                      justify="left").pack(padx=20, pady=20, anchor="w")
         try:
             self.notebook.select(int(load_setting("last_tab", 0) or 0))
         except tk.TclError:
@@ -1987,6 +2012,14 @@ class DownloaderApp:
     def _pp_hook(self, d: dict):
         if d.get("status") == "started":
             self.msg_queue.put(("status", f"Processing ({d.get('postprocessor', '')})…"))
+        elif d.get("status") == "finished" and d.get("postprocessor") == "MoveFiles":
+            # remember where this file came from, for the Sort tab
+            try:
+                import sort_tab
+                it = self._my_item()
+                sort_tab.record_download(d.get("info_dict") or {}, (it or {}).get("url", ""))
+            except Exception:  # noqa: BLE001 - never let this break a download
+                pass
 
     # ---------- Engine updates ----------
     def _auto_update(self):
@@ -2261,7 +2294,48 @@ def main():
         rc |= 0 if okpdf else 1
         import upscale_tab
         rc |= 1 if upscale_tab.selftest(ff) else 0
+        import sort_tab
+        rc |= 1 if sort_tab.selftest(ff) else 0
         sys.exit(rc if support else 1)
+    if "--uitest" in sys.argv:              # used by the build: open every tab and use the Sort tab
+        root = tk.Tk()
+        app = DownloaderApp(root)
+        root.update()
+        problems = [n for n in ("torrents", "converter", "clips", "upscaler", "sorter")
+                    if not getattr(app, n, None)]
+        if not problems:
+            import sort_tab
+            import subprocess as sp
+            import tempfile
+            ff = find_ffmpeg()
+            t = tempfile.mkdtemp()
+            src = os.path.join(t, "ui test.mp4")
+            sp.run([ff, "-y", "-loglevel", "error", "-f", "lavfi", "-i", "testsrc2=size=640x360:rate=25",
+                    "-t", "3", "-pix_fmt", "yuv420p", src], check=True)
+            st = app.sorter
+            info = sort_tab.identify(ff, st.ffprobe, st.helper, src)
+            st.items = {"x1": info, "x2": dict(info, path=src, name="copy.mp4")}
+            sort_tab.group_duplicates(list(st.items.values()))
+            st._refresh_filters()
+            st._populate()
+            st.tree.selection_set(("x1",))
+            st._show()
+            root.update()
+            for _ in range(20):
+                root.update()
+                time.sleep(0.1)
+            text = st.info.get("1.0", "end")
+            print("Sort tab list rows:", len(st.tree.get_children()), "| filters:", len(st.show_box["values"]))
+            print("Sort tab info starts:", text.splitlines()[0])
+            if len(st.tree.get_children()) != 2 or "WHAT'S IN IT" not in text:
+                problems.append("sort tab list")
+            app.notebook.select(app.notebook.tabs()[-1])
+            root.update()
+            app.clips.show_folder(t)
+            root.update()
+        print("UI test:", "OK" if not problems else f"FAILED {problems}")
+        root.destroy()
+        sys.exit(1 if problems else 0)
     root = tk.Tk()
     if sys.platform.startswith("linux"):
         try:

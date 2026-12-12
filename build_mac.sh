@@ -65,6 +65,10 @@ say "Test-encoding every format/codec combination (2-3 minutes)…"
   || fail "core codecs failed - see codec-test-results.txt"
 sed -n 2p codec-test-results.txt
 
+say "Building the on-device recognition helper…"
+if [ "$ARCH" = arm64 ]; then T=arm64-apple-macos11; else T=x86_64-apple-macos11; fi
+swiftc -O -target "$T" -o clip_vision clip_vision.swift && ./clip_vision version || rm -f clip_vision
+
 echo "{\"build\": $LOCAL_BUILD, \"repo\": \"DFVMG/video-downloader\"}" > build_info.json
 
 # --- Build the app --------------------------------------------------------------
@@ -92,6 +96,8 @@ rm -rf build dist
   --hidden-import audio_meter \
   --hidden-import upscale_tab \
   --hidden-import cleanup \
+  --hidden-import sort_tab \
+  $( [ -x clip_vision ] && echo --add-binary clip_vision:. ) \
   --add-data "codec_support.json:." \
   --add-data "build_info.json:." \
   --collect-data certifi \

@@ -102,6 +102,27 @@ jobs:
             echo "AI upscaler not available - the app will offer Standard only"; rm -rf realesrgan
           fi
 
+      - name: Build the on-device recognition helper (Sort tab)
+        continue-on-error: true
+        run: |
+          set -uo pipefail
+          if [ "$(uname -m)" = arm64 ]; then T=arm64-apple-macos11; else T=x86_64-apple-macos11; fi
+          if swiftc -O -target "$T" -o clip_vision clip_vision.swift; then
+            ./clip_vision version
+            ffmpeg_bin="$PWD/ffmpeg"
+            "$ffmpeg_bin" -y -loglevel error -f lavfi -i "testsrc2=size=640x360" -frames:v 1 t.jpg
+            "$ffmpeg_bin" -y -loglevel error -f lavfi -i "sine=f=440" -t 5 -ac 1 -ar 16000 t.wav
+            ./clip_vision image t.jpg | head -c 600; echo
+            ./clip_vision sound t.wav | head -c 400; echo
+          else
+            echo "recognition helper didn't build - the Sort tab will still read details, sources and duplicates"
+            rm -f clip_vision
+          fi
+
+      - name: Sort tab self-test (before packaging)
+        run: |
+          python sort_tab.py --selftest "$PWD/ffmpeg"
+
       - name: Upscaler self-test (before packaging)
         run: |
           python upscale_tab.py --selftest "$PWD/ffmpeg"
@@ -119,8 +140,9 @@ jobs:
         run: |
           set -euo pipefail
           AI_ARGS=()
+          if [ -x clip_vision ]; then AI_ARGS+=(--add-binary "clip_vision:."); fi
           if [ -x realesrgan/realesrgan-ncnn-vulkan ]; then
-            AI_ARGS=(--add-binary "realesrgan/realesrgan-ncnn-vulkan:realesrgan" --add-data "realesrgan/models:realesrgan/models")
+            AI_ARGS+=(--add-binary "realesrgan/realesrgan-ncnn-vulkan:realesrgan" --add-data "realesrgan/models:realesrgan/models")
           fi
           pyinstaller --noconfirm --clean --log-level WARN \
             --windowed \
@@ -146,6 +168,7 @@ jobs:
             --hidden-import audio_meter \
             --hidden-import upscale_tab \
             --hidden-import cleanup \
+            --hidden-import sort_tab \
             ${AI_ARGS[@]+"${AI_ARGS[@]}"} \
             --collect-data certifi \
             video_downloader.py
@@ -154,6 +177,10 @@ jobs:
       - name: Self-test inside the packaged app
         run: |
           "dist/#1 Video App.app/Contents/MacOS/#1 Video App" --selftest --youtube
+
+      - name: Window test (every tab opens; Sort tab lists and describes a clip)
+        run: |
+          "dist/#1 Video App.app/Contents/MacOS/#1 Video App" --uitest
 
       - name: Smoke test (app opens and stays open)
         run: |

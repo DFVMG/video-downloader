@@ -592,6 +592,10 @@ class ClipsTab:
                     self._populate()
                     if self._tab_active():
                         self.tree.focus_set()
+                    want = getattr(self, "_pending_select", None)
+                    if want and want in self.by_path and self.tree.exists(self.by_path[want]):
+                        self._pending_select = None
+                        self._select_iid(self.by_path[want])
                     if not clips:
                         self._status(f"No videos in {folder}. Downloads appear here when they finish.")
                 elif m[0] == "detail":
@@ -709,6 +713,39 @@ class ClipsTab:
             self.images["preview"] = img
             if self.player.state == "stopped" and self.player.pos == 0:
                 self.preview.config(image=img)
+
+    def show_folder(self, folder: str):
+        """Show a folder's clips (from the Sort tab)."""
+        self.folder_var.set(folder)
+        self.save_setting("clips_folder", folder)
+        self.search_var.set("")
+        self.refresh()
+
+    def show_path(self, path: str):
+        """Select a clip (from the Sort tab), switching folders if needed."""
+        iid = getattr(self, "by_path", {}).get(path)
+        if iid and self.tree.exists(iid):
+            self._select_iid(iid)
+            return
+        if iid:                                   # hidden by the search box
+            self.search_var.set("")
+            if self.tree.exists(iid):
+                self._select_iid(iid)
+                return
+        self._pending_select = path
+        folder = os.path.dirname(path)
+        if os.path.abspath(folder) != os.path.abspath(self.folder_var.get()) and not (
+                self.sub_var.get() and os.path.abspath(path).startswith(os.path.abspath(self.folder_var.get()))):
+            self.folder_var.set(folder)
+            self.save_setting("clips_folder", folder)
+        self.refresh()
+
+    def _select_iid(self, iid):
+        self.tree.selection_set((iid,))
+        self.tree.focus(iid)
+        self.tree.see(iid)
+        self.tree.focus_set()
+        self._show_selected()
 
     # ---------- actions ----------
     def _play(self):

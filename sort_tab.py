@@ -1,0 +1,1640 @@
+"""
+Sort tab for #1 Video App - identify clips, find duplicates and sort them into folders.
+
+For every clip in a folder it works out:
+  * the details: length, resolution class (480p ... 4K), orientation, frame rate,
+    codecs, bitrate, container, whether it has sound, and if the sound is silent
+  * where it came from: the page it was downloaded from (the app remembers this
+    for everything it downloads), the site, the uploader, and any link saved in
+    the file's own tags or by the browser
+  * what's in it: scene and object tags, people, faces (counted only), animals,
+    on-screen text, and what can be heard (music, speech, laughter ...), using the
+    Mac's own built-in recognition - nothing is uploaded
+  * duplicates: the same video saved more than once, even at another size,
+    quality or format, using a picture fingerprint of five frames
+
+Then it sorts them into subfolders by any of those (one or two levels deep),
+moving or copying, with a preview first and an Undo afterwards. Results are
+cached, so a second look at the same folder is instant.
+"""
+
+import hashlib
+import json
+import os
+import queue
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+from array import array
+from urllib.parse import urlparse
+
+try:
+    import tkinter as tk
+    from tkinter import ttk, filedialog, messagebox
+except Exception:  # noqa: BLE001 - allows headless tests
+    tk = ttk = filedialog = messagebox = None
+
+try:
+    from PIL import Image, ImageTk
+except Exception:  # noqa: BLE001
+    Image = ImageTk = None
+
+import clips_tab
+from clips_tab import human_len, human_size
+
+APP_SUPPORT = clips_tab.APP_SUPPORT
+CACHE_PATH = os.path.join(APP_SUPPORT, "identify-cache.json")
+SOURCES_PATH = os.path.join(APP_SUPPORT, "download-sources.json")
+UNDO_PATH = os.path.join(APP_SUPPORT, "last-sort.json")
+ENGINE_VERSION = 3                      # bump to make old cached results be redone
+FP_POINTS = (0.08, 0.27, 0.5, 0.73, 0.92)
+VISION_POINTS = (0.15, 0.5, 0.85)
+
+_lock = threading.Lock()
+
+
+# ---------------------------------------------------------------- small helpers
+def _load_json(path, default):
+    try:
+        with open(path) as f:
+            return json.load(f)
+    except Exception:  # noqa: BLE001
+        return default
+
+
+def _save_json(path, data):
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    tmp = path + ".tmp"
+    with open(tmp, "w") as f:
+        json.dump(data, f)
+    os.replace(tmp, path)
+
+
+def safe_folder_name(s: str) -> str:
+    s = re.sub(r'[/:\\\x00-\x1f]', "-", str(s)).strip(" .") or "Other"
+    return s[:80]
+
+
+# ---------------------------------------------------------------- where it came from
+SITE_NAMES = {
+    "youtube.com": "YouTube", "youtu.be": "YouTube", "tiktok.com": "TikTok",
+    "instagram.com": "Instagram", "facebook.com": "Facebook", "fb.watch": "Facebook",
+    "twitter.com": "X (Twitter)", "x.com": "X (Twitter)", "vimeo.com": "Vimeo",
+    "reddit.com": "Reddit", "redd.it": "Reddit", "twitch.tv": "Twitch",
+    "dailymotion.com": "Dailymotion", "soundcloud.com": "SoundCloud", "rumble.com": "Rumble",
+    "bilibili.com": "Bilibili", "streamable.com": "Streamable", "imgur.com": "Imgur",
+    "pinterest.com": "Pinterest", "snapchat.com": "Snapchat", "linkedin.com": "LinkedIn",
+    "archive.org": "Internet Archive", "bandcamp.com": "Bandcamp", "kick.com": "Kick",
+}
+
+
+def site_from_url(url: str) -> str:
+    try:
+        host = (urlparse(url).hostname or "").lower()
+    except Exception:  # noqa: BLE001
+        return ""
+    if not host:
+        return ""
+    for h in (host, ".".join(host.split(".")[-2:])):
+        if h.startswith("www."):
+            h = h[4:]
+        if h in SITE_NAMES:
+            return SITE_NAMES[h]
+    parts = [p for p in host.split(".") if p not in ("www", "m", "mobile")]
+    if len(parts) >= 2:
+        return ".".join(parts[-2:])
+    return host
+
+
+def record_download(info: dict, page_url: str = ""):
+    """Remember where a finished download came from (called by the Videos tab)."""
+    path = info.get("filepath") or info.get("_filename") or ""
+    if not path:
+        return
+    entry = {
+        "url": info.get("webpage_url") or info.get("original_url") or page_url or "",
+        "site": info.get("extractor_key") or "",
+        "uploader": info.get("uploader") or info.get("channel") or info.get("creator") or "",
+        "title": info.get("title") or "",
+        "uploaded": info.get("upload_date") or "",
+        "when": time.time(),
+    }
+    if entry["site"] in ("Generic", "HTML5MediaEmbed", ""):
+        entry["site"] = site_from_url(entry["url"])
+    elif entry["url"]:
+        entry["site"] = site_from_url(entry["url"]) or entry["site"]
+    with _lock:
+        data = _load_json(SOURCES_PATH, {})
+        data[os.path.basename(path)] = entry
+        if len(data) > 20000:                       # keep the newest
+            data = dict(sorted(data.items(), key=lambda kv: kv[1].get("when", 0))[-15000:])
+        try:
+            _save_json(SOURCES_PATH, data)
+        except OSError:
+            pass
+
+
+def _where_froms(path: str) -> list[str]:
+    """The download link the browser saves with a file (macOS 'Where from')."""
+    if sys.platform != "darwin":
+        return []
+    try:
+        r = subprocess.run(["mdls", "-raw", "-name", "kMDItemWhereFroms", path],
+                           capture_output=True, text=True, timeout=10)
+        return re.findall(r'"(https?://[^"]+)"', r.stdout or "")
+    except Exception:  # noqa: BLE001
+        return []
+
+
+FILENAME_HINTS = (
+    (re.compile(r"\[([A-Za-z0-9_-]{11})\]"), "YouTube"),
+    (re.compile(r"(?i)\btiktok\b|^\d{19}\.(mp4|mov)$"), "TikTok"),
+    (re.compile(r"(?i)_n\.mp4$|instagram|\bIG\b"), "Instagram"),
+    (re.compile(r"(?i)snapchat|^snap-"), "Snapchat"),
+    (re.compile(r"(?i)^screen recording|^screen shot|^bildschirmaufnahme"), "Screen recording"),
+    (re.compile(r"(?i)^IMG_\d+\.(mov|mp4)$|^MOV_\d+|^VID_\d{8}"), "Phone camera"),
+    (re.compile(r"(?i)^GH\d{6}|^GX\d{6}|^GOPR"), "GoPro"),
+    (re.compile(r"(?i)^DJI_"), "DJI drone"),
+    (re.compile(r"(?i)^PXL_\d{8}"), "Phone camera"),
+)
+
+
+def find_source(path: str, tags: dict, sources: dict | None = None) -> dict:
+    sources = _load_json(SOURCES_PATH, {}) if sources is None else sources
+    name = os.path.basename(path)
+    hit = sources.get(name)
+    if not hit:
+        stem = os.path.splitext(name)[0]
+        for k, v in sources.items():            # same name, converted to another format
+            if os.path.splitext(k)[0] == stem:
+                hit = v
+                break
+    if hit:
+        return {"url": hit.get("url", ""), "site": hit.get("site", ""),
+                "uploader": hit.get("uploader", ""), "title": hit.get("title", ""),
+                "uploaded": hit.get("uploaded", ""), "how": "downloaded with this app"}
+    for key in ("purl", "comment", "description", "url", "website"):
+        m = re.search(r"https?://\S+", str(tags.get(key, "")))
+        if m:
+            u = m.group(0)
+            return {"url": u, "site": site_from_url(u), "uploader": tags.get("artist", ""),
+                    "title": tags.get("title", ""), "uploaded": "", "how": "link saved in the file"}
+    for u in _where_froms(path):
+        return {"url": u, "site": site_from_url(u), "uploader": "", "title": "",
+                "uploaded": "", "how": "saved by the browser"}
+    for rx, site in FILENAME_HINTS:
+        if rx.search(name):
+            return {"url": "", "site": site, "uploader": tags.get("artist", ""), "title": "",
+                    "uploaded": "", "how": "guessed from the file name"}
+    make = tags.get("com.apple.quicktime.make") or tags.get("make") or ""
+    model = tags.get("com.apple.quicktime.model") or tags.get("model") or ""
+    if make or model:
+        return {"url": "", "site": f"{make} {model}".strip() or "Camera", "uploader": "",
+                "title": "", "uploaded": "", "how": "camera info in the file"}
+    return {"url": "", "site": "", "uploader": tags.get("artist", ""), "title": "",
+            "uploaded": "", "how": ""}
+
+
+# ---------------------------------------------------------------- details
+def res_class(w: int, h: int) -> str:
+    short = min(w, h) if w and h else h
+    if not short:
+        return ""
+    for limit, name in ((4320, "8K"), (2160, "4K"), (1440, "1440p"), (1080, "1080p"),
+                        (720, "720p"), (480, "480p"), (360, "360p")):
+        if short >= limit * 0.92:
+            return name
+    return "Low (under 360p)"
+
+
+def length_bucket(secs: float) -> str:
+    if not secs:
+        return "Unknown length"
+    for limit, name in ((15, "Under 15 sec"), (60, "15 sec - 1 min"), (300, "1 - 5 min"),
+                        (1200, "5 - 20 min"), (3600, "20 - 60 min")):
+        if secs < limit:
+            return name
+    return "Over 1 hour"
+
+
+def details(ffprobe: str, path: str) -> dict:
+    d = {"duration": 0.0, "width": 0, "height": 0, "fps": 0.0, "vcodec": "", "acodec": "",
+         "bitrate": 0, "channels": 0, "sample_rate": 0, "container": "", "tags": {},
+         "created": "", "has_video": False, "has_audio": False, "rotation": 0}
+    try:
+        r = subprocess.run([ffprobe, "-v", "error", "-show_format", "-show_streams", "-of", "json", path],
+                           capture_output=True, text=True, timeout=40)
+        data = json.loads(r.stdout or "{}")
+    except Exception:  # noqa: BLE001
+        return d
+    fmt = data.get("format") or {}
+    d["duration"] = float(fmt.get("duration") or 0)
+    d["bitrate"] = int(float(fmt.get("bit_rate") or 0))
+    d["container"] = (fmt.get("format_name") or "").split(",")[0]
+    tags = {str(k).lower(): str(v) for k, v in (fmt.get("tags") or {}).items()}
+    for s in data.get("streams", []):
+        st = {str(k).lower(): str(v) for k, v in (s.get("tags") or {}).items()}
+        cover_art = bool((s.get("disposition") or {}).get("attached_pic"))
+        if s.get("codec_type") == "video" and not d["has_video"] and not cover_art:
+            d["has_video"] = True
+            d["vcodec"] = s.get("codec_name") or ""
+            d["width"], d["height"] = int(s.get("width") or 0), int(s.get("height") or 0)
+            try:
+                num, den = (s.get("avg_frame_rate") or s.get("r_frame_rate") or "0/1").split("/")
+                d["fps"] = round(float(num) / float(den), 2) if float(den) else 0.0
+            except (ValueError, ZeroDivisionError):
+                pass
+            rot = st.get("rotate") or ""
+            for sd in s.get("side_data_list") or []:
+                if "rotation" in sd:
+                    rot = sd["rotation"]
+            try:
+                d["rotation"] = int(float(rot)) % 360 if rot != "" else 0
+            except ValueError:
+                pass
+            if d["rotation"] in (90, 270):
+                d["width"], d["height"] = d["height"], d["width"]
+            for k in ("creation_time",):
+                if st.get(k) and not tags.get(k):
+                    tags[k] = st[k]
+        elif s.get("codec_type") == "audio" and not d["has_audio"]:
+            d["has_audio"] = True
+            d["acodec"] = s.get("codec_name") or ""
+            d["channels"] = int(s.get("channels") or 0)
+            d["sample_rate"] = int(s.get("sample_rate") or 0)
+    d["tags"] = tags
+    d["created"] = tags.get("com.apple.quicktime.creationdate") or tags.get("creation_time") \
+        or tags.get("date") or ""
+    return d
+
+
+def orientation(w: int, h: int) -> str:
+    if not w or not h:
+        return ""
+    r = w / h
+    if r > 1.1:
+        return "Landscape"
+    if r < 0.9:
+        return "Portrait (vertical)"
+    return "Square"
+
+
+# ---------------------------------------------------------------- fingerprint (duplicates)
+def _dhash_at(ffmpeg: str, path: str, t: float) -> int | None:
+    try:
+        r = subprocess.run([ffmpeg, "-hide_banner", "-loglevel", "error", "-ss", f"{t:.2f}", "-i", path,
+                            "-frames:v", "1", "-vf", "scale=9:8:flags=area,format=gray",
+                            "-f", "rawvideo", "-"], capture_output=True, timeout=30)
+    except Exception:  # noqa: BLE001
+        return None
+    px = r.stdout
+    if len(px) < 72:
+        return None
+    bits = 0
+    for y in range(8):
+        row = px[y * 9:(y + 1) * 9]
+        for x in range(8):
+            bits = (bits << 1) | (1 if row[x] > row[x + 1] else 0)
+    # A flat (black/blank) frame tells us nothing
+    if max(px[:72]) - min(px[:72]) < 6:
+        return -1
+    return bits
+
+
+def fingerprint(ffmpeg: str, path: str, duration: float) -> list[int]:
+    if not duration:
+        return []
+    return [h for h in (_dhash_at(ffmpeg, path, max(0.0, duration * p)) for p in FP_POINTS)
+            if h is not None]
+
+
+def quick_hash(path: str) -> str:
+    """Exact-copy check: size + the first and last megabyte."""
+    h = hashlib.sha1()
+    try:
+        size = os.path.getsize(path)
+        h.update(str(size).encode())
+        with open(path, "rb") as f:
+            h.update(f.read(1 << 20))
+            if size > 2 << 20:
+                f.seek(-(1 << 20), 2)
+                h.update(f.read(1 << 20))
+    except OSError:
+        return ""
+    return h.hexdigest()
+
+
+def _ham(a: int, b: int) -> int:
+    return bin(a ^ b).count("1")
+
+
+def same_video(a: dict, b: dict) -> bool:
+    if a.get("qhash") and a.get("qhash") == b.get("qhash"):
+        return True
+    da, db = a.get("duration", 0), b.get("duration", 0)
+    if not da or not db or abs(da - db) > max(1.5, 0.02 * max(da, db)):
+        return False
+    fa, fb = a.get("fp") or [], b.get("fp") or []
+    pairs = [(x, y) for x, y in zip(fa, fb) if x >= 0 and y >= 0]
+    if len(pairs) < 3:
+        return False
+    dists = sorted(_ham(x, y) for x, y in pairs)
+    # most frames must match closely (allows one odd frame, e.g. a different intro)
+    return sum(dists[:-1]) / (len(dists) - 1) <= 8 and dists[len(dists) // 2] <= 10
+
+
+def quality_score(c: dict) -> tuple:
+    """Best copy = highest resolution, then the longest, then the higher bitrate.
+    If two copies are equal in every way, either one is kept."""
+    return (c.get("height", 0) * c.get("width", 0), round(c.get("duration", 0), 1),
+            c.get("bitrate", 0), c.get("has_audio", False), c.get("size", 0))
+
+
+def group_duplicates(clips: list[dict]) -> int:
+    """Sets c['dup'] = group number and c['dup_keep'] = True on the best copy. Returns # groups."""
+    for c in clips:
+        c.pop("dup", None)
+        c.pop("dup_keep", None)
+    clips = [c for c in clips if c.get("fp") or c.get("qhash")]
+    parent = list(range(len(clips)))
+
+    def find(i):
+        while parent[i] != i:
+            parent[i] = parent[parent[i]]
+            i = parent[i]
+        return i
+    order = sorted(range(len(clips)), key=lambda i: clips[i].get("duration", 0))
+    for n, i in enumerate(order):                   # only compare clips of similar length
+        di = clips[i].get("duration", 0)
+        for j in order[n + 1:]:
+            dj = clips[j].get("duration", 0)
+            if dj - di > max(1.5, 0.02 * dj):
+                break
+            if same_video(clips[i], clips[j]):
+                parent[find(j)] = find(i)
+    # exact copies of zero-length/audio files too
+    by_hash = {}
+    for i, c in enumerate(clips):
+        if c.get("qhash"):
+            if c["qhash"] in by_hash:
+                parent[find(i)] = find(by_hash[c["qhash"]])
+            else:
+                by_hash[c["qhash"]] = i
+    groups: dict[int, list[int]] = {}
+    for i in range(len(clips)):
+        groups.setdefault(find(i), []).append(i)
+    n = 0
+    for members in groups.values():
+        if len(members) < 2:
+            continue
+        n += 1
+        best = max(members, key=lambda i: quality_score(clips[i]))
+        for i in members:
+            clips[i]["dup"] = n
+            clips[i]["dup_keep"] = i == best
+    return n
+
+
+# ---------------------------------------------------------------- what's in it
+CATEGORY_WORDS = (
+    ("Screen & text", ("screenshot", "document", "text", "computer", "monitor", "screen", "diagram",
+                       "chart", "illustrations", "cartoon", "website", "menu")),
+    ("Sports & fitness", ("sport", "ball", "soccer", "football", "basketball", "baseball", "tennis",
+                          "golf", "stadium", "gym", "fitness", "athlete", "boxing", "wrestling",
+                          "skateboard", "surfing", "ski", "swimming", "racing", "motorsport")),
+    ("Music & concerts", ("concert", "musical_instrument", "guitar", "piano", "drum", "stage",
+                          "microphone", "music", "singer", "performance", "dj")),
+    ("Vehicles", ("car", "vehicle", "truck", "motorcycle", "bus", "train", "aircraft", "airplane",
+                  "boat", "ship", "bicycle", "wheel", "automobile", "road")),
+    ("Animals & pets", ("animal", "dog", "cat", "bird", "horse", "pet", "mammal", "fish", "insect",
+                        "canine", "feline", "wildlife", "reptile")),
+    ("Food & cooking", ("food", "dish", "meal", "kitchen", "cooking", "dessert", "drink", "fruit",
+                        "vegetable", "baked_goods", "restaurant")),
+    ("Nature & outdoors", ("outdoor", "sky", "mountain", "tree", "forest", "beach", "ocean", "water",
+                           "sea", "lake", "river", "sunset", "sunrise", "snow", "landscape", "plant",
+                           "flower", "grass", "desert", "garden")),
+    ("City & buildings", ("building", "city", "street", "architecture", "skyscraper", "house",
+                          "bridge", "structure", "urban", "interior_room", "room", "office")),
+    ("People", ("people", "person", "adult", "child", "crowd", "portrait", "selfie", "face",
+                "wedding", "party", "celebration")),
+    ("Games", ("video_game", "game", "gaming")),
+)
+
+
+def _label_words(label: str) -> set:
+    return set(re.split(r"[_\s/-]+", label.lower())) | {label.lower()}
+
+
+def categorize(labels: dict, people: int, text_lines: int, sounds: dict, has_video: bool) -> str:
+    if not has_video:
+        if sounds.get("music", 0) >= 0.3:
+            return "Music & concerts"
+        return "Audio only"
+    score: dict[str, float] = {}
+    for label, conf in labels.items():
+        words = _label_words(label)
+        for cat, keys in CATEGORY_WORDS:
+            if any(k in words or k == label.lower() for k in keys):
+                score[cat] = score.get(cat, 0) + conf
+    if people:
+        score["People"] = score.get("People", 0) + 0.4 + 0.1 * min(people, 5)
+    if text_lines >= 6:
+        score["Screen & text"] = score.get("Screen & text", 0) + 0.6
+    if sounds.get("music", 0) >= 0.5:
+        score["Music & concerts"] = score.get("Music & concerts", 0) + 0.3
+    if not score:
+        return "Other"
+    return max(score.items(), key=lambda kv: kv[1])[0]
+
+
+def pretty_label(label: str) -> str:
+    return label.replace("_", " ").replace("other", "").strip()
+
+
+def _vision_frames(ffmpeg: str, path: str, duration: float, tmp: str) -> list[str]:
+    out = []
+    for n, p in enumerate(VISION_POINTS):
+        jpg = os.path.join(tmp, f"v{n}.jpg")
+        t = max(0.0, duration * p) if duration else 0.0
+        try:
+            subprocess.run([ffmpeg, "-y", "-hide_banner", "-loglevel", "error", "-ss", f"{t:.2f}", "-i", path,
+                            "-frames:v", "1", "-vf", "scale='min(768,iw)':-2", "-q:v", "3", jpg],
+                           capture_output=True, timeout=40)
+        except Exception:  # noqa: BLE001
+            continue
+        if os.path.exists(jpg) and os.path.getsize(jpg) > 0:
+            out.append(jpg)
+    return out
+
+
+def _audio_sample(ffmpeg: str, path: str, duration: float, tmp: str) -> str | None:
+    wav = os.path.join(tmp, "a.wav")
+    start = duration * 0.1 if duration > 90 else 0.0
+    try:
+        subprocess.run([ffmpeg, "-y", "-hide_banner", "-loglevel", "error", "-ss", f"{start:.2f}", "-i", path,
+                        "-t", "60", "-vn", "-ac", "1", "-ar", "16000", "-c:a", "pcm_s16le", wav],
+                       capture_output=True, timeout=90)
+    except Exception:  # noqa: BLE001
+        return None
+    return wav if os.path.exists(wav) and os.path.getsize(wav) > 1000 else None
+
+
+def loudness(wav: str) -> float:
+    """Average level of a 16-bit mono wav in dB (-90 = silent)."""
+    try:
+        with open(wav, "rb") as f:
+            raw = f.read()
+        i = raw.find(b"data")
+        a = array("h")
+        a.frombytes(raw[i + 8:len(raw) - (len(raw) - i - 8) % 2] if i >= 0 else b"")
+        if sys.byteorder != "little":
+            a.byteswap()
+        if not a:
+            return -90.0
+        step = max(1, len(a) // 200000)
+        vals = a[::step]
+        ms = sum(v * v for v in vals) / len(vals)
+        import math
+        return round(20 * math.log10(max(ms ** 0.5, 1) / 32768), 1)
+    except Exception:  # noqa: BLE001
+        return -90.0
+
+
+def run_vision(helper: str | None, args: list[str], timeout=120):
+    if not helper:
+        return None
+    try:
+        r = subprocess.run([helper] + args, capture_output=True, text=True, timeout=timeout)
+        return json.loads((r.stdout or "").strip().splitlines()[-1])
+    except Exception:  # noqa: BLE001
+        return None
+
+
+def identify(ffmpeg: str, ffprobe: str, helper: str | None, path: str, sources: dict | None = None,
+             look_inside: bool = True) -> dict:
+    """Everything the Sort tab knows about one clip."""
+    st = os.stat(path)
+    c = {"path": path, "name": os.path.basename(path), "size": st.st_size, "mtime": st.st_mtime,
+         "v": ENGINE_VERSION}
+    c.update(details(ffprobe, path))
+    c["res"] = res_class(c["width"], c["height"]) if c["has_video"] else "Audio only"
+    c["orient"] = orientation(c["width"], c["height"]) if c["has_video"] else ""
+    c["length"] = length_bucket(c["duration"])
+    c["source"] = find_source(path, c["tags"], sources)
+    c["qhash"] = quick_hash(path)
+    c["fp"] = fingerprint(ffmpeg, path, c["duration"]) if c["has_video"] else []
+    c["labels"], c["text"], c["faces"], c["people"], c["animals"], c["sounds"] = {}, [], 0, 0, {}, {}
+    c["loud"] = None
+    c["looked"] = False
+    with tempfile.TemporaryDirectory() as tmp:
+        if c["has_audio"]:
+            wav = _audio_sample(ffmpeg, path, c["duration"], tmp)
+            if wav:
+                c["loud"] = loudness(wav)
+                if look_inside:
+                    res = run_vision(helper, ["sound", wav])
+                    if isinstance(res, dict):
+                        c["sounds"] = {k: round(v, 2) for k, v in (res.get("sounds") or {}).items()
+                                       if v >= 0.1}
+        if c["has_video"] and look_inside:
+            frames = _vision_frames(ffmpeg, path, c["duration"], tmp)
+            res = run_vision(helper, ["image"] + frames) if frames else None
+            if isinstance(res, list):
+                c["looked"] = True
+                text_seen = []
+                for fr in res:
+                    if not isinstance(fr, dict):
+                        continue
+                    for k, v in (fr.get("labels") or {}).items():
+                        c["labels"][k] = max(c["labels"].get(k, 0), round(v, 2))
+                    for k, v in (fr.get("animals") or {}).items():
+                        c["animals"][k] = max(c["animals"].get(k, 0), round(v, 2))
+                    c["faces"] = max(c["faces"], int(fr.get("faces") or 0))
+                    c["people"] = max(c["people"], int(fr.get("people") or 0))
+                    for line in fr.get("text") or []:
+                        if line not in text_seen and len(line.strip()) > 1:
+                            text_seen.append(line.strip())
+                c["text"] = text_seen[:40]
+                c["labels"] = dict(sorted(c["labels"].items(), key=lambda kv: -kv[1])[:25])
+    c["category"] = categorize(c["labels"], max(c["people"], c["faces"]), len(c["text"]),
+                               c["sounds"], c["has_video"]) if (c["looked"] or not c["has_video"]) \
+        else "Not looked at"
+    c["silent"] = c["has_audio"] and c["loud"] is not None and c["loud"] < -55
+    return c
+
+
+def tag_list(c: dict, n: int = 6) -> list[str]:
+    tags = []
+    for k, v in sorted(c.get("labels", {}).items(), key=lambda kv: -kv[1]):
+        if v >= 0.35 and pretty_label(k):
+            tags.append(pretty_label(k))
+    for k in c.get("animals", {}):
+        if k.lower() not in tags:
+            tags.insert(0, k.lower())
+    for k, v in sorted(c.get("sounds", {}).items(), key=lambda kv: -kv[1]):
+        if v >= 0.25:
+            tags.append("♪ " + pretty_label(k))
+    return tags[:n]
+
+
+def sound_kind(c: dict) -> str:
+    if not c.get("has_audio"):
+        return "No sound"
+    if c.get("silent"):
+        return "Silent"
+    s = c.get("sounds") or {}
+    if s.get("music", 0) >= 0.4:
+        return "Music"
+    if s.get("speech", 0) >= 0.3:
+        return "Speech"
+    return "Has sound"
+
+
+# ---------------------------------------------------------------- sorting
+SORT_KEYS = {
+    "What's in it": lambda c: c.get("category") or "Other",
+    "Source site": lambda c: (c.get("source") or {}).get("site") or "Unknown source",
+    "Uploader / channel": lambda c: (c.get("source") or {}).get("uploader") or "Unknown uploader",
+    "Resolution": lambda c: c.get("res") or "Unknown",
+    "Orientation": lambda c: c.get("orient") or "Audio only",
+    "Length": lambda c: c.get("length") or "Unknown length",
+    "Month": lambda c: time.strftime("%Y-%m %B", time.localtime(c.get("mtime", 0))),
+    "Year": lambda c: time.strftime("%Y", time.localtime(c.get("mtime", 0))),
+    "Sound": sound_kind,
+    "File type": lambda c: os.path.splitext(c["name"])[1].lstrip(".").upper() or "Other",
+    "People in it": lambda c: ("No people" if not max(c.get("people", 0), c.get("faces", 0)) else
+                               "1 person" if max(c.get("people", 0), c.get("faces", 0)) == 1 else
+                               "Group (2+)") if c.get("has_video") else "Audio only",
+    "Duplicates": lambda c: ("Duplicates - best copy" if c.get("dup_keep") else
+                             "Duplicates - extra copies") if c.get("dup") else "No duplicates",
+}
+SORT_CHOICES = list(SORT_KEYS)
+NONE = "(nothing)"
+
+
+def plan_sort(clips: list[dict], dest: str, first: str, second: str = NONE) -> list[tuple[str, str]]:
+    """[(from, to)] - the moves a sort would make. Never overwrites: adds (2), (3) ..."""
+    plan, taken = [], set()
+    for c in clips:
+        parts = [safe_folder_name(SORT_KEYS[first](c))]
+        if second and second != NONE and second != first:
+            parts.append(safe_folder_name(SORT_KEYS[second](c)))
+        folder = os.path.join(dest, *parts)
+        base, ext = os.path.splitext(c["name"])
+        to = os.path.join(folder, c["name"])
+        n = 2
+        while (to in taken or os.path.exists(to)) and os.path.abspath(to) != os.path.abspath(c["path"]):
+            to = os.path.join(folder, f"{base} ({n}){ext}")
+            n += 1
+        if os.path.abspath(to) == os.path.abspath(c["path"]):
+            continue
+        taken.add(to)
+        plan.append((c["path"], to))
+    return plan
+
+
+def do_sort(plan, copy: bool, progress=None, root: str | None = None) -> tuple[list, list]:
+    done, failed = [], []
+    root = root or (os.path.commonpath([os.path.dirname(d) for _, d in plan]) if plan else "")
+    made_root = bool(root) and not os.path.exists(root)
+    for i, (src, dst) in enumerate(plan):
+        try:
+            os.makedirs(os.path.dirname(dst), exist_ok=True)
+            if os.path.exists(dst):
+                raise FileExistsError(dst)
+            if copy:
+                shutil.copy2(src, dst)
+            else:
+                shutil.move(src, dst)
+            done.append((src, dst))
+        except Exception as e:  # noqa: BLE001
+            failed.append((src, str(e)))
+        if progress:
+            progress(i + 1, len(plan))
+    try:
+        _save_json(UNDO_PATH, {"copy": copy, "moves": done, "when": time.time(), "root": root,
+                               "made_root": made_root})
+    except OSError:
+        pass
+    return done, failed
+
+
+def undo_last_sort() -> tuple[int, list]:
+    data = _load_json(UNDO_PATH, None)
+    if not data or not data.get("moves"):
+        return 0, []
+    n, failed = 0, []
+    for src, dst in reversed(data["moves"]):
+        try:
+            if data.get("copy"):
+                if os.path.exists(dst):
+                    os.remove(dst)
+            else:
+                if os.path.exists(src):
+                    raise FileExistsError(f"something is already at {src}")
+                os.makedirs(os.path.dirname(src), exist_ok=True)
+                shutil.move(dst, src)
+            n += 1
+            # tidy away folders the sort made that are now empty
+            root = data.get("root") or ""
+            d = os.path.dirname(dst)
+            while root and d.startswith(root) and (d != root or data.get("made_root")):
+                try:
+                    os.rmdir(d)
+                except OSError:
+                    break
+                if d == root:
+                    break
+                d = os.path.dirname(d)
+        except Exception as e:  # noqa: BLE001
+            failed.append(f"{os.path.basename(dst)}: {e}")
+    os.replace(UNDO_PATH, UNDO_PATH + ".undone")
+    return n, failed
+
+
+def _next_number(folder: str, name: str) -> int:
+    """1 + the highest Name_NN already in the folder."""
+    rx = re.compile(r"^" + re.escape(name) + r"_(\d+)(?: \(\d+\))?\.[^.]+$", re.IGNORECASE)
+    hi = 0
+    try:
+        for f in os.listdir(folder):
+            m = rx.match(f)
+            if m:
+                hi = max(hi, int(m.group(1)))
+    except OSError:
+        pass
+    return hi + 1
+
+
+def plan_naming(clips: list[dict], parent: str, name: str) -> list[tuple[str, str]]:
+    """Move clips into parent/<name>/ as <name>_01.ext, <name>_02.ext ... continuing any
+    numbering already there. Oldest clip gets the lowest number."""
+    name = safe_folder_name(name)
+    folder = os.path.join(parent, name)
+    n = _next_number(folder, name)
+    total = n - 1 + len(clips)
+    width = max(2, len(str(total)))
+    plan, taken = [], set()
+    for c in sorted(clips, key=lambda c: (c.get("mtime", 0), c["name"])):
+        ext = os.path.splitext(c["name"])[1].lower()
+        while True:
+            to = os.path.join(folder, f"{name}_{n:0{width}d}{ext}")
+            n += 1
+            if to not in taken and not os.path.exists(to):
+                break
+        taken.add(to)
+        plan.append((c["path"], to))
+    return plan
+
+
+def _norm(t: str) -> str:
+    return " " + re.sub(r"[^0-9a-z]+", " ", t.lower()).strip() + " "
+
+
+def match_names(clips: list[dict], names: list[str]) -> tuple[dict, list[dict]]:
+    """{name: [clips]} for clips whose file name, original title or uploader contains the
+    name (as whole words; 'Anna Bell' also matches 'anna_bell' and 'AnnaBell'). A clip that
+    matches several names goes with the first one listed. Returns (matches, unmatched)."""
+    out = {n: [] for n in names}
+    left = []
+    for c in clips:
+        src = c.get("source") or {}
+        text = " ".join([os.path.splitext(c["name"])[0], src.get("title", ""), src.get("uploader", ""),
+                         str((c.get("tags") or {}).get("title", "")),
+                         str((c.get("tags") or {}).get("artist", ""))])
+        spaced = _norm(text)
+        squashed = re.sub(r"[^0-9a-z]+", "", text.lower())
+        for n in names:
+            key = _norm(n)
+            if key.strip() and (key in spaced or (len(key.replace(" ", "")) >= 6 and
+                                                  key.replace(" ", "") in squashed)):
+                out[n].append(c)
+                break
+        else:
+            left.append(c)
+    return out, left
+
+
+def find_helper(ffmpeg: str | None) -> str | None:
+    here = [os.path.dirname(ffmpeg)] if ffmpeg else []
+    if getattr(sys, "_MEIPASS", None):
+        here.append(sys._MEIPASS)
+    here.append(os.path.dirname(os.path.abspath(__file__)))
+    for d in here:
+        p = os.path.join(d, "clip_vision")
+        if os.path.isfile(p) and os.access(p, os.X_OK):
+            return p
+    return None
+
+
+def describe(c: dict) -> str:
+    """Everything known about a clip, as readable text."""
+    L = []
+    src = c.get("source") or {}
+    L.append(f"WHAT'S IN IT:  {c.get('category', '')}")
+    tags = tag_list(c, 14)
+    if tags:
+        L.append("Tags:  " + ", ".join(tags))
+    if c.get("has_video") and c.get("looked"):
+        ppl = max(c.get("people", 0), c.get("faces", 0))
+        L.append(f"People:  {ppl or 'none seen'}" + (f"   (faces: {c['faces']})" if c.get("faces") else ""))
+    if c.get("animals"):
+        L.append("Animals:  " + ", ".join(c["animals"]))
+    snd = c.get("sounds") or {}
+    if snd:
+        L.append("Sounds:  " + ", ".join(f"{pretty_label(k)} {int(v * 100)}%"
+                                         for k, v in sorted(snd.items(), key=lambda kv: -kv[1])[:6]))
+    if c.get("text"):
+        L.append("Text on screen:  " + " | ".join(c["text"][:8]))
+    if c.get("has_video") and not c.get("looked"):
+        L.append("(Picture recognition isn't available on this Mac, so only details were read.)")
+    L.append("")
+    L.append("WHERE IT CAME FROM")
+    if src.get("site"):
+        L.append(f"Site:  {src['site']}" + (f"   ({src['how']})" if src.get("how") else ""))
+    if src.get("uploader"):
+        L.append(f"Uploader:  {src['uploader']}")
+    if src.get("title"):
+        L.append(f"Original title:  {src['title']}")
+    if src.get("uploaded"):
+        u = src["uploaded"]
+        L.append(f"Uploaded:  {u[:4]}-{u[4:6]}-{u[6:]}" if len(u) == 8 else f"Uploaded:  {u}")
+    if src.get("url"):
+        L.append(f"Link:  {src['url']}")
+    if not any(src.get(k) for k in ("site", "url", "uploader")):
+        L.append("Unknown - it wasn't downloaded with this app and the file has no link in it.")
+    L.append("")
+    L.append("DETAILS")
+    if c.get("has_video"):
+        L.append(f"Picture:  {c['width']}×{c['height']}  ({c.get('res')}, {c.get('orient', '').lower()})"
+                 + (f",  {c['fps']:g} fps" if c.get("fps") else ""))
+    L.append(f"Length:  {human_len(c.get('duration', 0)) or 'unknown'}")
+    codecs = " / ".join(x.upper() for x in (c.get("vcodec"), c.get("acodec")) if x)
+    L.append(f"Format:  {c.get('container', '').upper()}  {codecs}".rstrip())
+    if c.get("bitrate"):
+        L.append(f"Bitrate:  {c['bitrate'] / 1e6:.1f} Mb/s")
+    if c.get("has_audio"):
+        ch = {1: "mono", 2: "stereo", 6: "5.1"}.get(c.get("channels", 0), f"{c.get('channels')} ch")
+        lv = "" if c.get("loud") is None else f",  level {c['loud']:.0f} dB" + ("  (SILENT)" if c.get("silent") else "")
+        L.append(f"Sound:  {ch}, {c.get('sample_rate', 0) // 1000} kHz{lv}")
+    else:
+        L.append("Sound:  none")
+    L.append(f"File size:  {human_size(c.get('size', 0))}")
+    L.append(f"File date:  {time.strftime('%b %-d, %Y %-I:%M %p', time.localtime(c.get('mtime', 0)))}")
+    if c.get("created"):
+        L.append(f"Recorded:  {c['created'][:19].replace('T', ' ')}")
+    if c.get("dup"):
+        L.append("")
+        L.append(f"DUPLICATE  (group {c['dup']}):  "
+                 + ("this is the best copy" if c.get("dup_keep") else "another copy is better quality"))
+    L.append("")
+    L.append(c["path"])
+    return "\n".join(L)
+
+
+# ================================================================ the tab
+class SortTab:
+    COLS = (("category", "What's in it", 130), ("tags", "Tags", 200), ("res", "Quality", 70),
+            ("length", "Length", 60), ("orient", "Shape", 80), ("source", "Source", 110),
+            ("sound", "Sound", 75), ("dup", "Duplicate", 90))
+
+    def __init__(self, parent, ffmpeg, load_setting, save_setting, open_in_clips=None,
+                 clips_folder=None, on_sorted=None):
+        self.parent = parent
+        self.ffmpeg = ffmpeg
+        here = os.path.dirname(ffmpeg) if ffmpeg else ""
+        fp = os.path.join(here, "ffprobe") if ffmpeg else ""
+        self.ffprobe = fp if fp and os.path.exists(fp) else shutil.which("ffprobe")
+        self.helper = find_helper(ffmpeg)
+        self.load_setting, self.save_setting = load_setting, save_setting
+        self.open_in_clips = open_in_clips
+        self.clips_folder = clips_folder
+        self.on_sorted = on_sorted
+        self.items: dict[str, dict] = {}
+        self.msgs: "queue.Queue[tuple]" = queue.Queue()
+        self.gen = 0
+        self.busy = False
+        self.images = {}
+        self.cache = _load_json(CACHE_PATH, {})
+        self._build()
+        self.parent.after(150, self._poll)
+
+    # ---------- UI ----------
+    def _build(self):
+        f = self.parent
+        f.columnconfigure(0, weight=1)
+        f.rowconfigure(2, weight=1)
+        pad = {"padx": 10, "pady": 4}
+
+        top = ttk.Frame(f)
+        top.grid(row=0, column=0, sticky="ew", **pad)
+        ttk.Label(top, text="Folder:").pack(side="left")
+        start = self.load_setting("sort_folder", None) or \
+            (self.clips_folder() if self.clips_folder else clips_tab.DEFAULT_FOLDER)
+        self.folder_var = tk.StringVar(value=start)
+        ttk.Entry(top, textvariable=self.folder_var, width=30).pack(side="left", padx=4, fill="x", expand=True)
+        ttk.Button(top, text="Choose…", command=self._choose).pack(side="left")
+        self.sub_var = tk.BooleanVar(value=self.load_setting("sort_subfolders", True))
+        ttk.Checkbutton(top, text="Include subfolders", variable=self.sub_var,
+                        command=lambda: self.save_setting("sort_subfolders", self.sub_var.get())
+                        ).pack(side="left", padx=8)
+        self.look_var = tk.BooleanVar(value=self.load_setting("sort_look_inside", True))
+        ttk.Checkbutton(top, text="Look inside (tags, people, text, sounds)", variable=self.look_var,
+                        command=lambda: self.save_setting("sort_look_inside", self.look_var.get())
+                        ).pack(side="left", padx=(0, 8))
+        self.go_btn = ttk.Button(top, text="Identify clips", command=self.start)
+        self.go_btn.pack(side="left")
+        self.stop_btn = ttk.Button(top, text="Stop", command=self.stop, state="disabled")
+        self.stop_btn.pack(side="left", padx=(4, 0))
+
+        prog = ttk.Frame(f)
+        prog.grid(row=1, column=0, sticky="ew", padx=10)
+        self.bar = ttk.Progressbar(prog, mode="determinate", maximum=1)
+        self.bar.pack(side="left", fill="x", expand=True)
+        ttk.Label(prog, text="  Show:").pack(side="left")
+        self.show_var = tk.StringVar(value="Everything")
+        self.show_box = ttk.Combobox(prog, textvariable=self.show_var, state="readonly", width=22,
+                                     values=["Everything"])
+        self.show_box.pack(side="left", padx=4)
+        self.show_box.bind("<<ComboboxSelected>>", lambda e: self._populate())
+        ttk.Label(prog, text="Search:").pack(side="left", padx=(6, 2))
+        self.search_var = tk.StringVar()
+        ttk.Entry(prog, textvariable=self.search_var, width=16).pack(side="left")
+        self.search_var.trace_add("write", lambda *a: self._populate())
+
+        panes = ttk.Panedwindow(f, orient="horizontal")
+        panes.grid(row=2, column=0, sticky="nsew", **pad)
+        left, right = ttk.Frame(panes), ttk.Frame(panes)
+        panes.add(left, weight=3)
+        panes.add(right, weight=1)
+
+        cols = tuple(c for c, _, _ in self.COLS)
+        self.tree = ttk.Treeview(left, columns=cols, show="tree headings", selectmode="extended")
+        self.tree.heading("#0", text="Clip", command=lambda: self._sort_by("name"))
+        self.tree.column("#0", width=230, minwidth=120, stretch=True)
+        for c, t, w in self.COLS:
+            self.tree.heading(c, text=t, command=lambda c=c: self._sort_by(c))
+            self.tree.column(c, width=w, minwidth=40, stretch=False)
+        sb = ttk.Scrollbar(left, command=self.tree.yview)
+        xsb = ttk.Scrollbar(left, orient="horizontal", command=self.tree.xview)
+        self.tree.configure(yscrollcommand=sb.set, xscrollcommand=xsb.set)
+        left.columnconfigure(0, weight=1)
+        left.rowconfigure(0, weight=1)
+        self.tree.grid(row=0, column=0, sticky="nsew")
+        sb.grid(row=0, column=1, sticky="ns")
+        xsb.grid(row=1, column=0, sticky="ew")
+        self.tree.tag_configure("dupx", foreground="#c0392b")
+        self.tree.tag_configure("dupk", foreground="#1e8449")
+        self.tree.bind("<<TreeviewSelect>>", lambda e: self._show())
+        self.tree.bind("<Double-1>", lambda e: self._open_clips())
+        self.sort_col, self.sort_rev = "name", False
+
+        self.preview = tk.Label(right, background="#1c1c1e", borderwidth=0, width=360, height=203)
+        self.preview.pack(anchor="nw", padx=(8, 0))
+        bb = ttk.Frame(right)
+        bb.pack(fill="x", padx=(8, 0), pady=4)
+        ttk.Button(bb, text="Watch in Clips", command=self._open_clips).pack(side="left")
+        ttk.Button(bb, text="Show in Finder", command=self._reveal).pack(side="left", padx=4)
+        ttk.Button(bb, text="Open link", command=self._open_link).pack(side="left")
+        ttk.Button(bb, text="View its folder in Clips", command=self._folder_in_clips).pack(side="left", padx=4)
+        tf = ttk.Frame(right)
+        tf.pack(fill="both", expand=True, padx=(8, 0))
+        self.info = tk.Text(tf, wrap="word", height=12, width=44, borderwidth=0, highlightthickness=0,
+                            font=("TkDefaultFont", 12), padx=6, pady=6)
+        isb = ttk.Scrollbar(tf, command=self.info.yview)
+        self.info.configure(yscrollcommand=isb.set)
+        self.info.pack(side="left", fill="both", expand=True)
+        isb.pack(side="right", fill="y")
+        self._set_info("Choose a folder and click Identify clips.\n\nThe app reads each clip's details, "
+                       "works out where it came from, looks at a few frames and listens to the sound to "
+                       "tag what's in it, and finds duplicates. Then sort them into folders below.\n\n"
+                       "Everything happens on this Mac - nothing is uploaded.")
+
+        # --- sorting controls ---
+        srt = ttk.LabelFrame(f, text="Sort into folders")
+        srt.grid(row=3, column=0, sticky="ew", padx=10, pady=(2, 4))
+        ttk.Label(srt, text="Sort by:").grid(row=0, column=0, sticky="w", padx=(8, 2), pady=4)
+        self.by1 = tk.StringVar(value=self.load_setting("sort_by1", "What's in it"))
+        self.by2 = tk.StringVar(value=self.load_setting("sort_by2", NONE))
+        ttk.Combobox(srt, textvariable=self.by1, values=SORT_CHOICES, state="readonly", width=18
+                     ).grid(row=0, column=1, sticky="w")
+        ttk.Label(srt, text="then by:").grid(row=0, column=2, padx=(8, 2))
+        ttk.Combobox(srt, textvariable=self.by2, values=[NONE] + SORT_CHOICES, state="readonly", width=18
+                     ).grid(row=0, column=3, sticky="w")
+        self.which_var = tk.StringVar(value="all")
+        ttk.Radiobutton(srt, text="All shown", variable=self.which_var, value="all").grid(row=0, column=4, padx=(14, 2))
+        ttk.Radiobutton(srt, text="Selected only", variable=self.which_var, value="sel").grid(row=0, column=5)
+        ttk.Label(srt, text="Put them in:").grid(row=1, column=0, sticky="w", padx=(8, 2), pady=4)
+        self.dest_var = tk.StringVar(value=self.load_setting("sort_dest", ""))
+        ttk.Entry(srt, textvariable=self.dest_var, width=40).grid(row=1, column=1, columnspan=3, sticky="ew")
+        ttk.Button(srt, text="Choose…", command=self._choose_dest).grid(row=1, column=4, padx=(8, 2))
+        self.copy_var = tk.BooleanVar(value=self.load_setting("sort_copy", False))
+        ttk.Checkbutton(srt, text="Copy (keep originals)", variable=self.copy_var).grid(row=1, column=5)
+        btns = ttk.Frame(srt)
+        btns.grid(row=0, column=6, rowspan=2, padx=(16, 8), sticky="e")
+        ttk.Button(btns, text="Preview & sort…", command=self._preview_sort).pack(fill="x")
+        ttk.Button(btns, text="Undo last sort", command=self._undo).pack(fill="x", pady=(4, 0))
+        dupf = ttk.Frame(srt)
+        dupf.grid(row=2, column=0, columnspan=7, sticky="w", padx=8, pady=(2, 6))
+        ttk.Label(dupf, text="Duplicates:").pack(side="left")
+        ttk.Button(dupf, text="Select extra copies", command=self._select_extras).pack(side="left", padx=4)
+        ttk.Button(dupf, text="Move extra copies to Trash…", command=self._trash_extras).pack(side="left")
+        ttk.Label(dupf, text="  (keeps the best-quality copy of each)", foreground="#888").pack(side="left")
+        namef = ttk.Frame(srt)
+        namef.grid(row=3, column=0, columnspan=7, sticky="w", padx=8, pady=(0, 6))
+        ttk.Label(namef, text="Name:").pack(side="left")
+        ttk.Button(namef, text="Name selected clips…", command=self._name_selected).pack(side="left", padx=4)
+        ttk.Button(namef, text="Find names in titles…", command=self._names_from_titles).pack(side="left")
+        ttk.Label(namef, text="  a folder per name, files renamed Name_01, Name_02 …",
+                  foreground="#888").pack(side="left")
+        srt.columnconfigure(3, weight=1)
+
+        self.status_var = tk.StringVar(value="" if self.helper else
+                                       "Picture recognition helper not found - details, sources and "
+                                       "duplicates still work.")
+        ttk.Label(f, textvariable=self.status_var, foreground="#666").grid(row=4, column=0, sticky="w",
+                                                                          padx=10, pady=(0, 6))
+
+    def _set_info(self, text):
+        self.info.config(state="normal")
+        self.info.delete("1.0", "end")
+        self.info.insert("1.0", text)
+        self.info.config(state="disabled")
+
+    def _choose(self):
+        d = filedialog.askdirectory(initialdir=self.folder_var.get() or clips_tab.DEFAULT_FOLDER)
+        if d:
+            self.folder_var.set(d)
+            self.save_setting("sort_folder", d)
+
+    def _choose_dest(self):
+        d = filedialog.askdirectory(initialdir=self.dest_var.get() or self.folder_var.get())
+        if d:
+            self.dest_var.set(d)
+            self.save_setting("sort_dest", d)
+
+    # ---------- identifying ----------
+    def start(self):
+        if self.busy:
+            return
+        folder = self.folder_var.get()
+        if not os.path.isdir(folder):
+            messagebox.showerror("Identify clips", "That folder doesn't exist.")
+            return
+        if not self.ffmpeg or not self.ffprobe:
+            messagebox.showerror("Identify clips", "ffmpeg is missing, so clips can't be read.")
+            return
+        self.save_setting("sort_folder", folder)
+        self.gen += 1
+        self.busy = True
+        self.go_btn.config(state="disabled")
+        self.stop_btn.config(state="normal")
+        self.items = {}
+        self._populate()
+        self.status_var.set("Looking for clips…")
+        threading.Thread(target=self._worker, args=(self.gen, folder, self.sub_var.get(),
+                                                    self.look_var.get()), daemon=True).start()
+
+    def stop(self):
+        self.gen += 1
+        self.busy = False
+        self.go_btn.config(state="normal")
+        self.stop_btn.config(state="disabled")
+        self.status_var.set("Stopped.")
+
+    def _cache_key(self, path, st):
+        return f"{path}|{st.st_size}|{int(st.st_mtime)}"
+
+    def _worker(self, gen, folder, recursive, look):
+        found = clips_tab.scan_folder(folder, recursive)
+        self.msgs.put(("count", gen, len(found)))
+        sources = _load_json(SOURCES_PATH, {})
+        jobs = queue.Queue()
+        for c in found:
+            jobs.put(c)
+        done = [0]
+        dlock = threading.Lock()
+
+        def run():
+            while gen == self.gen:
+                try:
+                    c = jobs.get_nowait()
+                except queue.Empty:
+                    return
+                try:
+                    st = os.stat(c["path"])
+                    key = self._cache_key(c["path"], st)
+                    hit = self.cache.get(key)
+                    if hit and hit.get("v") == ENGINE_VERSION and (hit.get("looked") or not look
+                                                                   or not hit.get("has_video")
+                                                                   or not self.helper):
+                        info = dict(hit)
+                        info["source"] = find_source(c["path"], info.get("tags", {}), sources)
+                    else:
+                        info = identify(self.ffmpeg, self.ffprobe, self.helper, c["path"], sources, look)
+                        with dlock:
+                            self.cache[key] = info
+                    if gen == self.gen:
+                        self.msgs.put(("item", gen, info))
+                except Exception as e:  # noqa: BLE001
+                    self.msgs.put(("log", gen, f"Couldn't read {c['name']}: {e}"))
+                with dlock:
+                    done[0] += 1
+                    self.msgs.put(("progress", gen, done[0], len(found)))
+
+        workers = [threading.Thread(target=run, daemon=True) for _ in range(min(3, os.cpu_count() or 2))]
+        for w in workers:
+            w.start()
+        for w in workers:
+            w.join()
+        if gen != self.gen:
+            return
+        with dlock:
+            # forget cache entries for files that are gone, then save
+            live = {k: v for k, v in self.cache.items() if os.path.exists(k.split("|")[0])}
+            self.cache = live
+            try:
+                _save_json(CACHE_PATH, live)
+            except OSError:
+                pass
+        self.msgs.put(("finished", gen, len(found)))
+
+    def _poll(self):
+        changed = False
+        try:
+            for _ in range(200):
+                m = self.msgs.get_nowait()
+                kind = m[0]
+                if kind == "thumb":
+                    self._show_thumb(m[2], m[3])
+                    continue
+                if kind == "sortprog":
+                    self.bar.config(maximum=m[3], value=m[2])
+                    self.status_var.set(f"Sorting… {m[2]} of {m[3]}")
+                    continue
+                if kind == "sorted":
+                    self._after_sort(*m[2:])
+                    continue
+                if m[1] != self.gen:
+                    continue
+                if kind == "count":
+                    self.bar.config(maximum=max(1, m[2]), value=0)
+                    self.status_var.set(f"Identifying {m[2]} clips…" if m[2] else "No clips in that folder.")
+                elif kind == "item":
+                    info = m[2]
+                    iid = "s" + hashlib.sha1(info["path"].encode()).hexdigest()[:16]
+                    self.items[iid] = info
+                    changed = True
+                elif kind == "progress":
+                    self.bar.config(value=m[2])
+                    self.status_var.set(f"Identifying… {m[2]} of {m[3]}")
+                elif kind == "log":
+                    self.status_var.set(m[2])
+                elif kind == "finished":
+                    self.busy = False
+                    self.go_btn.config(state="normal")
+                    self.stop_btn.config(state="disabled")
+                    groups = group_duplicates(list(self.items.values()))
+                    changed = True
+                    self._summary(groups)
+        except queue.Empty:
+            pass
+        if changed:
+            self._refresh_filters()
+            self._populate()
+        self.parent.after(200, self._poll)
+
+    def _summary(self, groups):
+        items = list(self.items.values())
+        extra = sum(1 for c in items if c.get("dup") and not c.get("dup_keep"))
+        waste = sum(c["size"] for c in items if c.get("dup") and not c.get("dup_keep"))
+        cats = {}
+        for c in items:
+            cats[c.get("category")] = cats.get(c.get("category"), 0) + 1
+        top = ", ".join(f"{k} {v}" for k, v in sorted(cats.items(), key=lambda kv: -kv[1])[:4])
+        msg = f"{len(items)} clips identified  •  {top}"
+        if groups:
+            msg += f"  •  {groups} duplicate set{'s' if groups != 1 else ''} ({extra} extra, {human_size(waste)})"
+        self.status_var.set(msg)
+
+    # ---------- list ----------
+    def _refresh_filters(self):
+        vals = ["Everything"]
+        if any(c.get("dup") for c in self.items.values()):
+            vals += ["Duplicates only", "Extra copies only"]
+        cats = sorted({c.get("category", "") for c in self.items.values()} - {""})
+        vals += [f"What's in it: {x}" for x in cats]
+        sites = sorted({(c.get("source") or {}).get("site", "") for c in self.items.values()} - {""})
+        vals += [f"Source: {x}" for x in sites]
+        res = sorted({c.get("res", "") for c in self.items.values()} - {""})
+        vals += [f"Quality: {x}" for x in res]
+        vals += ["Silent or no sound", "Has text on screen", "Has people", "Unknown source"]
+        self.show_box.config(values=vals)
+        if self.show_var.get() not in vals:
+            self.show_var.set("Everything")
+
+    def _passes(self, c) -> bool:
+        s = self.show_var.get()
+        src = c.get("source") or {}
+        if s == "Duplicates only" and not c.get("dup"):
+            return False
+        if s == "Extra copies only" and not (c.get("dup") and not c.get("dup_keep")):
+            return False
+        if s.startswith("What's in it: ") and c.get("category") != s[14:]:
+            return False
+        if s.startswith("Source: ") and src.get("site") != s[8:]:
+            return False
+        if s.startswith("Quality: ") and c.get("res") != s[9:]:
+            return False
+        if s == "Silent or no sound" and sound_kind(c) not in ("Silent", "No sound"):
+            return False
+        if s == "Has text on screen" and not c.get("text"):
+            return False
+        if s == "Has people" and not max(c.get("people", 0), c.get("faces", 0)):
+            return False
+        if s == "Unknown source" and src.get("site"):
+            return False
+        q = self.search_var.get().strip().lower()
+        if q:
+            hay = " ".join([c["name"], c.get("category", ""), " ".join(c.get("labels", {})),
+                            " ".join(c.get("animals", {})), " ".join(c.get("sounds", {})),
+                            " ".join(c.get("text", [])), src.get("site", ""), src.get("uploader", ""),
+                            src.get("title", ""), src.get("url", ""), c.get("res", "")]).lower()
+            hay = hay.replace("_", " ")
+            if not all(w in hay for w in q.split()):
+                return False
+        return True
+
+    def _values(self, c):
+        dup = ""
+        if c.get("dup"):
+            dup = f"#{c['dup']} " + ("best" if c.get("dup_keep") else "extra")
+        return (c.get("category", ""), ", ".join(tag_list(c)), c.get("res", ""),
+                human_len(c.get("duration", 0)), (c.get("orient") or "").replace(" (vertical)", ""),
+                (c.get("source") or {}).get("site", ""), sound_kind(c), dup)
+
+    def _sort_by(self, col):
+        if col == self.sort_col:
+            self.sort_rev = not self.sort_rev
+        else:
+            self.sort_col, self.sort_rev = col, False
+        self._populate()
+
+    def _key(self, iid):
+        c = self.items[iid]
+        col = self.sort_col
+        if col == "name":
+            return c["name"].lower()
+        if col == "length":
+            return c.get("duration", 0)
+        if col == "res":
+            return c.get("height", 0) * c.get("width", 0)
+        if col == "dup":
+            return (c.get("dup") or 10 ** 6, not c.get("dup_keep"))
+        vals = dict(zip((x for x, _, _ in self.COLS), self._values(c)))
+        return str(vals.get(col, "")).lower()
+
+    def _populate(self):
+        sel = set(self.tree.selection())
+        self.tree.delete(*self.tree.get_children())
+        for iid in sorted(self.items, key=self._key, reverse=self.sort_rev):
+            c = self.items[iid]
+            if not self._passes(c):
+                continue
+            tag = ("dupk",) if c.get("dup_keep") else ("dupx",) if c.get("dup") else ()
+            self.tree.insert("", "end", iid=iid, text=c["name"], values=self._values(c), tags=tag)
+        keep = [i for i in sel if self.tree.exists(i)]
+        if keep:
+            self.tree.selection_set(keep)
+
+    def _selected(self):
+        return [self.items[i] for i in self.tree.selection() if i in self.items]
+
+    def _shown(self):
+        return [self.items[i] for i in self.tree.get_children() if i in self.items]
+
+    def _show(self):
+        sel = self._selected()
+        if not sel:
+            return
+        c = sel[0]
+        self._set_info(describe(c))
+        if Image and self.ffmpeg and c.get("has_video"):
+            def load():
+                t = clips_tab.make_thumbnail(self.ffmpeg, c["path"], c["mtime"], c.get("duration", 0))
+                self.msgs.put(("thumb", self.gen, c["path"], t))
+            threading.Thread(target=load, daemon=True).start()
+        elif Image:
+            self.images["preview"] = ImageTk.PhotoImage(clips_tab.placeholder((360, 203), True))
+            self.preview.config(image=self.images["preview"], width=360, height=203)
+
+    def _show_thumb(self, path, thumb):
+        sel = self._selected()
+        if not sel or sel[0]["path"] != path or not thumb:
+            return
+        try:
+            img = Image.open(thumb).convert("RGB").resize((360, 203), Image.LANCZOS)
+            self.images["preview"] = ImageTk.PhotoImage(img)
+            self.preview.config(image=self.images["preview"], width=360, height=203)
+        except Exception:  # noqa: BLE001
+            pass
+
+    # ---------- buttons ----------
+    def _open_clips(self):
+        sel = self._selected()
+        if sel and self.open_in_clips:
+            self.open_in_clips(sel[0]["path"])
+
+    def _folder_in_clips(self):
+        sel = self._selected()
+        folder = os.path.dirname(sel[0]["path"]) if sel else (self.dest_var.get() or self.folder_var.get())
+        if self.open_in_clips and os.path.isdir(folder):
+            self.open_in_clips(folder)
+
+    def _reveal(self):
+        sel = self._selected()
+        if sel:
+            subprocess.Popen(["open", "-R", sel[0]["path"]])
+
+    def _open_link(self):
+        sel = self._selected()
+        url = ((sel[0].get("source") or {}).get("url") if sel else "") or ""
+        if url.startswith(("http://", "https://")):
+            subprocess.Popen(["open", url])
+        else:
+            self.status_var.set("No link is known for that clip.")
+
+    def _select_extras(self):
+        ids = [i for i in self.tree.get_children()
+               if self.items[i].get("dup") and not self.items[i].get("dup_keep")]
+        if not ids:
+            self.status_var.set("No extra copies found." if self.items else "Identify clips first.")
+            return
+        self.tree.selection_set(ids)
+        self.tree.see(ids[0])
+        self.status_var.set(f"Selected {len(ids)} extra copies.")
+
+    def _trash_extras(self):
+        extras = [c for c in self.items.values() if c.get("dup") and not c.get("dup_keep")]
+        if not extras:
+            messagebox.showinfo("Duplicates", "No extra copies found." if self.items else
+                                "Click Identify clips first.")
+            return
+        total = sum(c["size"] for c in extras)
+        names = "\n".join("•  " + c["name"] for c in extras[:10]) + ("\n…" if len(extras) > 10 else "")
+        if not messagebox.askyesno("Move extra copies to Trash",
+                                   f"Move {len(extras)} extra cop{'ies' if len(extras) != 1 else 'y'} "
+                                   f"({human_size(total)}) to the Trash?\n\nThe best-quality copy of each "
+                                   f"video is kept.\n\n{names}\n\nYou can get them back from the Trash."):
+            return
+        failed = []
+        for c in extras:
+            p = c["path"].replace("\\", "\\\\").replace('"', '\\"')
+            r = subprocess.run(["osascript", "-e", f'tell application "Finder" to delete POSIX file "{p}"'],
+                               capture_output=True, text=True)
+            if r.returncode != 0 and os.path.exists(c["path"]):
+                failed.append(c["name"])
+        for iid in [i for i, c in self.items.items() if not os.path.exists(c["path"])]:
+            del self.items[iid]
+        group_duplicates(list(self.items.values()))
+        self._refresh_filters()
+        self._populate()
+        if failed:
+            messagebox.showerror("Duplicates", "Couldn't move:\n" + "\n".join(failed[:10]))
+        self.status_var.set(f"Moved {len(extras) - len(failed)} extra copies to the Trash "
+                            f"({human_size(total)} freed once the Trash is emptied).")
+        if self.on_sorted:
+            self.on_sorted()
+
+    def _preview_sort(self):
+        if self.busy:
+            messagebox.showinfo("Sort", "Wait for identifying to finish first.")
+            return
+        clips = self._selected() if self.which_var.get() == "sel" else self._shown()
+        if not clips:
+            messagebox.showinfo("Sort", "Click Identify clips first." if not self.items else
+                                "There are no clips to sort (check Show and Search).")
+            return
+        dest = self.dest_var.get().strip() or os.path.join(self.folder_var.get(), "Sorted")
+        self.dest_var.set(dest)
+        by1, by2 = self.by1.get(), self.by2.get()
+        for k, v in (("sort_by1", by1), ("sort_by2", by2), ("sort_dest", dest), ("sort_copy", self.copy_var.get())):
+            self.save_setting(k, v)
+        plan = plan_sort(clips, dest, by1, by2)
+        if not plan:
+            messagebox.showinfo("Sort", "Everything is already in the right folder.")
+            return
+        copy = self.copy_var.get()
+        win = tk.Toplevel(self.parent)
+        win.title("Preview sort")
+        win.geometry("760x480")
+        ttk.Label(win, text=f"{'Copy' if copy else 'Move'} {len(plan)} clip{'s' if len(plan) != 1 else ''} "
+                            f"into {dest}", font=("TkDefaultFont", 13, "bold")).pack(anchor="w", padx=10, pady=(10, 4))
+        tv = ttk.Treeview(win, show="tree")
+        tv.pack(fill="both", expand=True, padx=10)
+        folders = {}
+        for src, dst in plan:
+            rel = os.path.relpath(os.path.dirname(dst), dest)
+            folders.setdefault(rel, []).append(os.path.basename(dst))
+        for rel in sorted(folders):
+            node = tv.insert("", "end", text=f"📁 {rel}   ({len(folders[rel])})", open=len(folders) <= 6)
+            for name in sorted(folders[rel]):
+                tv.insert(node, "end", text=name)
+        bar = ttk.Frame(win)
+        bar.pack(fill="x", padx=10, pady=10)
+        note = ttk.Label(bar, text="Nothing is overwritten. You can Undo afterwards.", foreground="#666")
+        note.pack(side="left")
+
+        def go():
+            for b in (ok, cancel):
+                b.config(state="disabled")
+            note.config(text="Working…")
+
+            def work():
+                done, failed = do_sort(plan, copy, lambda i, n: self.msgs.put(("sortprog", self.gen, i, n)),
+                                       root=dest)
+                self.msgs.put(("sorted", self.gen, done, failed, copy, dest))
+            threading.Thread(target=work, daemon=True).start()
+            win.after(300, win.destroy)
+        cancel = ttk.Button(bar, text="Cancel", command=win.destroy)
+        cancel.pack(side="right")
+        ok = ttk.Button(bar, text="Copy now" if copy else "Move now", command=go)
+        ok.pack(side="right", padx=6)
+        win.transient(self.parent.winfo_toplevel())
+        win.grab_set()
+
+    def _name_selected(self):
+        if self.busy:
+            messagebox.showinfo("Name clips", "Wait for identifying to finish first.")
+            return
+        clips = self._selected()
+        if not clips:
+            messagebox.showinfo("Name clips", "Select one or more clips in the list first "
+                                "(⌘-click or Shift-click to pick several).")
+            return
+        from tkinter import simpledialog
+        guess = ""
+        ups = {(c.get("source") or {}).get("uploader", "") for c in clips} - {""}
+        if len(ups) == 1:
+            guess = ups.pop()
+        name = simpledialog.askstring("Name clips", f"Name for these {len(clips)} clip"
+                                      f"{'s' if len(clips) != 1 else ''}:\n(used for the folder and "
+                                      "the file names)", initialvalue=guess, parent=self.parent)
+        if not name or not name.strip():
+            return
+        name = safe_folder_name(name.strip())
+        parent = self.dest_var.get().strip() or os.path.join(self.folder_var.get(), "Sorted")
+        self.dest_var.set(parent)
+        self.save_setting("sort_dest", parent)
+        plan = plan_naming(clips, parent, name)
+        first, last = os.path.basename(plan[0][1]), os.path.basename(plan[-1][1])
+        if not messagebox.askyesno("Name clips", f"Move {len(plan)} clip{'s' if len(plan) != 1 else ''} into\n"
+                                                 f"{os.path.join(parent, name)}\n\nand rename them "
+                                                 f"{first}" + (f" … {last}" if len(plan) > 1 else "") +
+                                   "?\n\nYou can Undo afterwards."):
+            return
+
+        def work():
+            done, failed = do_sort(plan, False, lambda i, n: self.msgs.put(("sortprog", self.gen, i, n)),
+                                   root=parent)
+            self.msgs.put(("sorted", self.gen, done, failed, False, os.path.join(parent, name)))
+        threading.Thread(target=work, daemon=True).start()
+
+    def _names_from_titles(self):
+        if self.busy:
+            messagebox.showinfo("Find names", "Wait for identifying to finish first.")
+            return
+        clips = self._selected() if self.which_var.get() == "sel" else self._shown()
+        if not clips:
+            messagebox.showinfo("Find names", "Click Identify clips first.")
+            return
+        win = tk.Toplevel(self.parent)
+        win.title("Find names in titles")
+        win.geometry("760x520")
+        ttk.Label(win, text="Names to look for (one per line, or separated by commas):",
+                  font=("TkDefaultFont", 13, "bold")).pack(anchor="w", padx=10, pady=(10, 2))
+        ttk.Label(win, text="Matched against each clip's file name, its original title and the uploader "
+                            "the site gave. Nothing is moved until you click Move.",
+                  foreground="#666").pack(anchor="w", padx=10)
+        box = tk.Text(win, height=5, wrap="word")
+        box.pack(fill="x", padx=10, pady=6)
+        box.insert("1.0", "\n".join(self.load_setting("sort_names", []) or []))
+        tv = ttk.Treeview(win, show="tree")
+        tv.pack(fill="both", expand=True, padx=10)
+        bar = ttk.Frame(win)
+        bar.pack(fill="x", padx=10, pady=10)
+        note = ttk.Label(bar, text="", foreground="#666")
+        note.pack(side="left")
+        state = {"plan": []}
+
+        def names():
+            raw = box.get("1.0", "end")
+            seen, out = set(), []
+            for n in re.split(r"[\n,;]+", raw):
+                n = n.strip()
+                if n and n.lower() not in seen:
+                    seen.add(n.lower())
+                    out.append(n)
+            return out
+
+        def find():
+            ns = names()
+            self.save_setting("sort_names", ns)
+            tv.delete(*tv.get_children())
+            parent = self.dest_var.get().strip() or os.path.join(self.folder_var.get(), "Sorted")
+            matches, left = match_names(clips, ns)
+            plan = []
+            for n in ns:
+                if not matches[n]:
+                    tv.insert("", "end", text=f"{n}   (no clips found)")
+                    continue
+                p = plan_naming(matches[n], parent, n)
+                plan += p
+                node = tv.insert("", "end", text=f"📁 {safe_folder_name(n)}   ({len(p)})", open=True)
+                for src, dst in p:
+                    tv.insert(node, "end", text=f"{os.path.basename(src)}   →   {os.path.basename(dst)}")
+            if left:
+                node = tv.insert("", "end", text=f"Not matched - left where they are ({len(left)})")
+                for c in left[:300]:
+                    tv.insert(node, "end", text=c["name"])
+            state["plan"], state["parent"] = plan, parent
+            note.config(text=f"{len(plan)} clips will move into {parent}" if plan else "No matches yet.")
+            ok.config(state="normal" if plan else "disabled")
+
+        def go():
+            plan, parent = state["plan"], state["parent"]
+            self.dest_var.set(parent)
+            self.save_setting("sort_dest", parent)
+
+            def work():
+                done, failed = do_sort(plan, False, lambda i, n: self.msgs.put(("sortprog", self.gen, i, n)),
+                                       root=parent)
+                self.msgs.put(("sorted", self.gen, done, failed, False, parent))
+            threading.Thread(target=work, daemon=True).start()
+            win.destroy()
+        ttk.Button(bar, text="Cancel", command=win.destroy).pack(side="right")
+        ok = ttk.Button(bar, text="Move now", command=go, state="disabled")
+        ok.pack(side="right", padx=6)
+        ttk.Button(bar, text="Find matches", command=find).pack(side="right")
+        win.transient(self.parent.winfo_toplevel())
+        win.grab_set()
+        box.focus_set()
+
+    def _after_sort(self, done, failed, copy, dest):
+        if not copy:
+            moved = dict(done)
+            for iid, c in list(self.items.items()):
+                if c["path"] in moved:
+                    c["path"] = moved[c["path"]]
+                    c["name"] = os.path.basename(c["path"])
+            self._populate()
+        msg = f"{'Copied' if copy else 'Moved'} {len(done)} clip{'s' if len(done) != 1 else ''} into {dest}."
+        self.status_var.set(msg + (f"  {len(failed)} couldn't be {'copied' if copy else 'moved'}." if failed else ""))
+        if failed:
+            messagebox.showerror("Sort", "These couldn't be sorted:\n" +
+                                 "\n".join(f"{os.path.basename(s)}: {e}" for s, e in failed[:10]))
+        if self.on_sorted:
+            self.on_sorted()
+        if done and not copy and len({os.path.dirname(d) for _, d in done}) == 1 and self.open_in_clips \
+                and messagebox.askyesno("Sorted", msg + "\n\nView that folder in the Clips tab now?"):
+            self.open_in_clips(os.path.dirname(done[0][1]))
+
+    def _undo(self):
+        data = _load_json(UNDO_PATH, None)
+        if not data or not data.get("moves"):
+            messagebox.showinfo("Undo last sort", "There's no sort to undo.")
+            return
+        n = len(data["moves"])
+        what = "delete the copies it made" if data.get("copy") else "put the clips back where they were"
+        if not messagebox.askyesno("Undo last sort", f"Undo the last sort of {n} clip{'s' if n != 1 else ''}?"
+                                                     f"\n\nThis will {what}."):
+            return
+        done, failed = undo_last_sort()
+        if failed:
+            messagebox.showerror("Undo last sort", "Some couldn't be undone:\n" + "\n".join(failed[:10]))
+        self.status_var.set(f"Undid the sort for {done} clip{'s' if done != 1 else ''}. "
+                            "Click Identify clips to refresh the list.")
+        if self.on_sorted:
+            self.on_sorted()
+
+
+
+
+# ---------------------------------------------------------------- self-test
+def selftest(ffmpeg: str) -> int:
+    """Used by the build: makes a few test clips and checks every part. Returns 0 if OK."""
+    ffprobe = os.path.join(os.path.dirname(ffmpeg), "ffprobe")
+    if not os.path.exists(ffprobe):
+        ffprobe = shutil.which("ffprobe") or ffprobe
+    helper = find_helper(ffmpeg)
+    t = tempfile.mkdtemp()
+    a = os.path.join(t, "clip a.mp4")
+    run = lambda *x: subprocess.run([ffmpeg, "-y", "-loglevel", "error", *x], check=True)  # noqa: E731
+    run("-f", "lavfi", "-i", "testsrc2=size=1280x720:rate=25", "-f", "lavfi", "-i", "sine=f=440",
+        "-t", "6", "-c:v", "libx264", "-pix_fmt", "yuv420p", "-c:a", "aac", a)
+    b = os.path.join(t, "clip a small copy.webm")
+    run("-i", a, "-vf", "scale=640:360", "-c:v", "libvpx-vp9", "-b:v", "300k", "-deadline", "realtime",
+        "-cpu-used", "8", "-c:a", "libopus", b)
+    c = os.path.join(t, "different.mp4")
+    run("-f", "lavfi", "-i", "mandelbrot=size=360x640:rate=25", "-f", "lavfi", "-i", "anullsrc",
+        "-t", "6", "-c:v", "libx264", "-pix_fmt", "yuv420p", "-c:a", "aac", c)
+    record_download({"filepath": a, "webpage_url": "https://www.youtube.com/watch?v=abcdefghijk",
+                     "extractor_key": "Youtube", "uploader": "Test Channel", "title": "Clip A"})
+    infos = [identify(ffmpeg, ffprobe, helper, p) for p in (a, b, c)]
+    ia, ib, ic = infos
+    groups = group_duplicates(infos)
+    checks = {
+        "details": ia["res"] == "720p" and ia["orient"] == "Landscape" and abs(ia["duration"] - 6) < 0.5,
+        "portrait": ic["orient"] == "Portrait (vertical)" and ic["res"] == "360p",
+        "silent": ic["silent"] and not ia["silent"],
+        "source": ia["source"].get("site") == "YouTube" and ia["source"].get("uploader") == "Test Channel",
+        "duplicates": groups == 1 and ia.get("dup") and ia.get("dup") == ib.get("dup")
+        and ia.get("dup_keep") and not ib.get("dup_keep") and not ic.get("dup"),
+    }
+    plan = plan_sort(infos, os.path.join(t, "Sorted"), "Resolution", "Orientation")
+    done, failed = do_sort(plan, copy=True, root=os.path.join(t, "Sorted"))
+    checks["sort"] = len(done) == 3 and not failed and \
+        os.path.exists(os.path.join(t, "Sorted", "720p", "Landscape", "clip a.mp4"))
+    n, bad = undo_last_sort()
+    checks["undo"] = n == 3 and not bad and not os.path.exists(os.path.join(t, "Sorted"))
+    nplan = plan_naming([ia, ic], os.path.join(t, "Named"), "Jane Doe")
+    ndone, nfail = do_sort(nplan, copy=True, root=os.path.join(t, "Named"))
+    again = plan_naming([ib], os.path.join(t, "Named"), "Jane Doe")
+    checks["naming"] = not nfail and sorted(os.listdir(os.path.join(t, "Named", "Jane Doe"))) == \
+        ["Jane Doe_01.mp4", "Jane Doe_02.mp4"] and os.path.basename(again[0][1]) == "Jane Doe_03.webm"
+    m, left = match_names([dict(ia, name="Jane_Doe scene 2.mp4"), dict(ib, name="janedoe-xyz.mp4"),
+                           dict(ic, name="other.mp4")], ["Jane Doe", "Sam"])
+    checks["name matching"] = len(m["Jane Doe"]) == 2 and not m["Sam"] and len(left) == 1
+    longer = dict(ib, width=ia["width"], height=ia["height"], duration=ia["duration"] + 5)
+    checks["keeps longest when same quality"] = quality_score(longer) > quality_score(ia)
+    if helper:
+        v = run_vision(helper, ["version"])
+        checks["recognition helper"] = isinstance(v, dict) and v.get("ok")
+        checks["picture recognition"] = ia["looked"] and bool(ia["labels"])
+        print(f"   recognition: A -> {ia['category']}: {tag_list(ia, 8)}; text {ia['text'][:3]}; "
+              f"sounds {ia['sounds']}")
+    else:
+        print("   recognition helper: not bundled (details, sources, duplicates and sorting still work)")
+    rc = 0
+    for k, ok in checks.items():
+        print(f"sort tab {k}: {'OK' if ok else 'FAILED'}")
+        rc |= 0 if ok else 1
+    # don't leave the test clip in the user's real source list
+    with _lock:
+        data = _load_json(SOURCES_PATH, {})
+        data.pop(os.path.basename(a), None)
+        try:
+            _save_json(SOURCES_PATH, data)
+        except OSError:
+            pass
+    shutil.rmtree(t, ignore_errors=True)
+    return rc
+
+
+if __name__ == "__main__":
+    ff = sys.argv[sys.argv.index("--selftest") + 1] if "--selftest" in sys.argv else shutil.which("ffmpeg")
+    sys.exit(selftest(ff))
