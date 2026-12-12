@@ -897,7 +897,7 @@ def describe(c: dict) -> str:
     if c.get("text"):
         L.append("Text on screen:  " + " | ".join(c["text"][:8]))
     if c.get("has_video") and not c.get("looked"):
-        L.append("(Picture recognition isn't available on this Mac, so only details were read.)")
+        L.append("(Not looked inside - tick 'Look inside' and click Identify clips to tag what's in it.)")
     L.append("")
     L.append("WHERE IT CAME FROM")
     if src.get("site"):
@@ -1144,7 +1144,10 @@ class SortTab:
         ttk.Label(srt, text="Put them in:").grid(row=1, column=0, sticky="w", padx=(8, 2), pady=4)
         self.dest_var = tk.StringVar(value=self.load_setting("sort_dest", ""))
         ttk.Entry(srt, textvariable=self.dest_var, width=40).grid(row=1, column=1, columnspan=3, sticky="ew")
-        ttk.Button(srt, text="Choose…", command=self._choose_dest).grid(row=1, column=4, padx=(8, 2))
+        dbf = ttk.Frame(srt)
+        dbf.grid(row=1, column=4, padx=(8, 2))
+        ttk.Button(dbf, text="Choose…", command=self._choose_dest).pack(side="left")
+        ttk.Button(dbf, text="New folder…", command=self._new_dest).pack(side="left", padx=(4, 0))
         self.copy_var = tk.BooleanVar(value=self.load_setting("sort_copy", False))
         ttk.Checkbutton(srt, text="Copy (keep originals)", variable=self.copy_var).grid(row=1, column=5)
         btns = ttk.Frame(srt)
@@ -1217,6 +1220,26 @@ class SortTab:
         self._then = then
         self.start()
         return False
+
+    def _new_dest(self):
+        """Make a new folder to sort into (inside the chosen place, or next to the clips)."""
+        from tkinter import simpledialog
+        base = self.dest_var.get().strip() or self.folder_var.get().strip() or clips_tab.DEFAULT_FOLDER
+        while base and not os.path.isdir(base):
+            base = os.path.dirname(base)
+        name = simpledialog.askstring("New folder", f"Name for the new folder\n(it goes in {base}):",
+                                      initialvalue="Sorted", parent=self.parent)
+        if not name or not name.strip():
+            return
+        path = os.path.join(base, safe_folder_name(name.strip()))
+        try:
+            os.makedirs(path, exist_ok=True)
+        except OSError as e:
+            messagebox.showerror("New folder", f"Couldn't make that folder:\n{e}")
+            return
+        self.dest_var.set(path)
+        self.save_setting("sort_dest", path)
+        self.status_var.set(f"Sorted clips will go in {path}")
 
     def _choose_dest(self):
         d = filedialog.askdirectory(initialdir=self.dest_var.get() or self.folder_var.get())
