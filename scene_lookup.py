@@ -53,6 +53,32 @@ def search(query: str, per_page: int = 30) -> list[dict]:
     return out
 
 
+def by_id(video_id: str) -> dict | None:
+    """Exact lookup of one Eporner video by its ID (the [xxxxxxxxxxx] in Eporner's download names)."""
+    if not re.fullmatch(r"[A-Za-z0-9]{6,20}", video_id or ""):
+        return None
+    wait = 1.0 - (time.time() - _last[0])
+    if wait > 0:
+        time.sleep(wait)
+    _last[0] = time.time()
+    url = "https://www.eporner.com/api/v2/video/id/?" + urllib.parse.urlencode(
+        {"id": video_id, "thumbsize": "small", "format": "json"})
+    try:
+        req = urllib.request.Request(url, headers={"User-Agent": UA, "Accept": "application/json"})
+        with urllib.request.urlopen(req, timeout=20, context=_ctx()) as r:
+            v = json.loads(r.read().decode("utf-8", "replace"))
+    except Exception:  # noqa: BLE001
+        return None
+    if isinstance(v, list):
+        v = v[0] if v else {}
+    if not isinstance(v, dict) or not v.get("title"):
+        return None
+    m = re.match(r"(\d{4}-\d{2}-\d{2})", str(v.get("added") or ""))
+    return {"title": v.get("title") or "", "keywords": v.get("keywords") or "",
+            "date": m.group(1) if m else "", "length_sec": int(v.get("length_sec") or 0),
+            "url": v.get("url") or ""}
+
+
 def best_match(results: list[dict], title: str, duration: float) -> dict | None:
     """The result that is really this clip: close title AND same length (when known)."""
     want = _norm(title)
@@ -69,8 +95,14 @@ def best_match(results: list[dict], title: str, duration: float) -> dict | None:
     return best
 
 
-def lookup(clip_title: str, duration: float, performer: str = "", known=()) -> dict | None:
+def lookup(clip_title: str, duration: float, performer: str = "", known=(), video_id: str = "") -> dict | None:
     """{'title', 'date' (YYYY-MM-DD), 'performers' (known names found in its tags), 'url'} or None."""
+    if video_id:
+        hit = by_id(video_id)
+        if hit:
+            kw = _norm(hit["keywords"] + " " + hit["title"])
+            found = [k for k in known if _norm(k) and f" {_norm(k)} " in f" {kw} "]
+            return {"title": hit["title"], "date": hit["date"], "performers": found, "url": hit["url"]}
     words = " ".join(_norm(clip_title).split()[:8])
     query = " ".join(x for x in (performer, words) if x).strip()
     if len(query) < 4:
@@ -98,6 +130,10 @@ def selftest() -> int:
     print(f"scene lookup matching: {'OK' if ok else 'FAILED'}")
     live = search("pool party", per_page=3)
     print(f"scene lookup (Eporner API, needs internet): {len(live)} results")
+    if live and live[0].get("url"):
+        m = re.search(r"/(?:video-|hd-porn/)([A-Za-z0-9]+)", live[0]["url"])
+        one = by_id(m.group(1)) if m else None
+        print(f"scene lookup by ID: {'OK' if one and one.get('title') else 'no answer'}")
     return 0 if ok else 1
 
 

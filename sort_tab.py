@@ -50,7 +50,7 @@ APP_SUPPORT = clips_tab.APP_SUPPORT
 CACHE_PATH = os.path.join(APP_SUPPORT, "identify-cache.json")
 SOURCES_PATH = os.path.join(APP_SUPPORT, "download-sources.json")
 UNDO_PATH = os.path.join(APP_SUPPORT, "last-sort.json")
-ENGINE_VERSION = 5                      # bump to make old cached results be redone
+ENGINE_VERSION = 6                      # bump to make old cached results be redone
 FP_POINTS = (0.08, 0.27, 0.5, 0.73, 0.92)
 VISION_POINTS = (0.15, 0.5, 0.85)
 
@@ -88,7 +88,9 @@ SITE_NAMES = {
     "dailymotion.com": "Dailymotion", "soundcloud.com": "SoundCloud", "rumble.com": "Rumble",
     "bilibili.com": "Bilibili", "streamable.com": "Streamable", "imgur.com": "Imgur",
     "pinterest.com": "Pinterest", "snapchat.com": "Snapchat", "linkedin.com": "LinkedIn",
-    "archive.org": "Internet Archive", "bandcamp.com": "Bandcamp", "kick.com": "Kick",
+    "archive.org": "Internet Archive", "eporner.com": "Eporner", "xhamster.com": "xHamster",
+    "xnxx.com": "XNXX", "spankbang.com": "SpankBang", "redtube.com": "RedTube", "pornhub.com": "Pornhub",
+    "xvideos.com": "XVideos", "bandcamp.com": "Bandcamp", "kick.com": "Kick",
 }
 
 
@@ -224,6 +226,20 @@ def meta_performers(c: dict) -> list[str]:
     return out[:8]
 
 
+DL_NAME = re.compile(r"^(?P<site>[A-Za-z0-9.-]+\.(?:com|net|org|xxx|tv))\s*-\s*\[(?P<id>[A-Za-z0-9_-]{6,20})\]\s*"
+                     r"(?P<title>.*?)\s*(?:\((?P<q>\d{3,4})p?\))?$", re.IGNORECASE)
+
+
+def parse_download_name(name: str) -> dict:
+    """'EPORNER.COM - [0qMwh76Nj5p] Some Title (720).mp4' -> site, id, title, quality."""
+    m = DL_NAME.match(os.path.splitext(name)[0])
+    if not m:
+        return {}
+    site = m.group("site").lower()
+    return {"site": SITE_NAMES.get(site.removeprefix("www."), site.split(".")[0].capitalize()),
+            "id": m.group("id"), "title": m.group("title").strip(), "quality": m.group("q") or ""}
+
+
 def find_source(path: str, tags: dict, sources: dict | None = None) -> dict:
     sources = _load_json(SOURCES_PATH, {}) if sources is None else sources
     name = os.path.basename(path)
@@ -246,6 +262,10 @@ def find_source(path: str, tags: dict, sources: dict | None = None) -> dict:
             u = m.group(0)
             return {"url": u, "site": site_from_url(u), "uploader": tags.get("artist", ""),
                     "title": tags.get("title", ""), "uploaded": "", "how": "link saved in the file"}
+    dn = parse_download_name(name)
+    if dn:
+        return {"url": "", "site": dn["site"], "uploader": "", "title": dn["title"], "uploaded": "",
+                "how": "from the site's download name", "video_id": dn["id"]}
     for u in _where_froms(path):
         return {"url": u, "site": site_from_url(u), "uploader": "", "title": "",
                 "uploaded": "", "how": "saved by the browser"}
@@ -807,7 +827,9 @@ def _deslug(t: str) -> str:
     ext = os.path.splitext(t)[1].lower()
     if ext in clips_tab.VIDEO_EXT or ext in clips_tab.AUDIO_EXT:
         t = t[: -len(ext)]
-    t = re.sub(r"(?i)\b(?:www\.)?[a-z0-9-]+\.(?:com|net|org|xxx|tv)\b", " ", t)      # site.com
+    t = re.sub(r"(?i)\b(?:www\.)?[a-z0-9-]+\.(?:com|net|org|xxx|tv)\b\s*-?", " ", t)      # site.com
+    t = re.sub(r"\[[A-Za-z0-9_-]{6,20}\]", " ", t)                                     # [video id]
+    t = re.sub(r"\(\s*\d{3,4}p?\s*\)", " ", t)                                         # (720)
     t = t.replace("_", " ")
     if " " not in t.strip() and re.search(r"[-.]", t):
         t = re.sub(r"[-.]+", " ", t)
@@ -819,7 +841,8 @@ SITE_JUNK = re.compile(
     r"\s*[-|–—:]\s*(?:xhamster|spankbang|eporner|pornhub|xvideos|xnxx|redtube|youporn|tube8|"
     r"porntrex|hqporner|txxx|beeg|motherless|youtube|vimeo|free porn.*|porn videos?.*|hd porn.*)\b.*$",
     re.IGNORECASE)
-NOT_A_TITLE = re.compile(r"^(?:img|mov|vid|dsc|pxl|clip|video|untitled|download|screen recording)[\s_-]*\d*$|"
+NOT_A_TITLE = re.compile(r"^(?:img|mov|vid|dsc|pxl|clip|video|untitled|download|screen recording|hqcollect|collect|"
+                         r"scene|part|movie)[\s_-]*\d*$|"
                          r"^[0-9a-f_\-\s]{6,}$|^\d+$", re.IGNORECASE)
 
 
@@ -931,11 +954,21 @@ pov hd sex fuck fucks fucked fucking gets got get girl girls guy guys wife husba
 brother friend friends hard rough solo lesbian anal oral blowjob cumshot creampie compilation homemade
 real public outdoor shower bed bedroom kitchen hotel room office car pool beach night day morning
 episode vol volume season ep trailer preview exclusive premium uncut extended edition version remastered
-live music audio lyrics lyric feat ft vs vevo topic channel and""".split())
+live music audio lyrics lyric feat ft vs vevo topic channel and dick cock pussy ass tits boobs black white
+ebony asian latina blonde brunette redhead busty thick interracial bbc pawg hot horny naughty wet
+bounces bouncing rides riding gets takes loves fucks sucks hqcollect collection compilation""".split())
 
 
 def _words(t: str) -> list[str]:
     return re.findall(r"[A-Za-z][A-Za-z'.]*[A-Za-z]|[A-Za-z]", t)
+
+
+def folder_hint(c: dict) -> str:
+    """The clip's folder name, when it looks like a person's name the user filed it under."""
+    f = os.path.basename(os.path.dirname(c.get("path", "")))
+    if not f or GENERIC_FOLDERS.match(f) or re.search(r"\d", f) or not 1 <= len(f.split()) <= 4:
+        return ""
+    return " ".join(w[:1].upper() + w[1:] for w in f.split()) if f == f.lower() else f
 
 
 def suggest_names(clips: list[dict], limit: int = 60) -> list[tuple[str, int]]:
@@ -964,6 +997,9 @@ def suggest_names(clips: list[dict], limit: int = 60) -> list[tuple[str, int]]:
                  _deslug(os.path.splitext(c.get("name", ""))[0])]
         for who in list(src.get("cast") or []) + meta_performers(c):
             add(str(who), i, sure=True)
+        fh = folder_hint(c)
+        if fh:
+            add(fh, i, sure=True)
         up = (src.get("uploader") or "").strip()
         if up and len(up.split()) <= 3:
             add(up, i, sure=True)
@@ -1002,6 +1038,9 @@ def suggest_names(clips: list[dict], limit: int = 60) -> list[tuple[str, int]]:
     keep = []
     for name, n in out:
         if any(name.lower() in other.lower() and other != name and m >= n for other, m in keep):
+            continue
+        # "Jane Doe Bounces" is just "Jane Doe" plus a word from the title
+        if any(other.lower() in name.lower() and other != name and m >= n for other, m in out):
             continue
         keep.append((name, n))
     return keep[:limit]
@@ -1050,7 +1089,7 @@ def match_names(clips: list[dict], names: list[str]) -> tuple[dict, list[dict]]:
     for c in clips:
         src = c.get("source") or {}
         text = " ".join([os.path.splitext(c["name"])[0], src.get("title", ""), src.get("uploader", ""),
-                         " , ".join(src.get("cast") or []), " , ".join(meta_performers(c)),
+                         " , ".join(src.get("cast") or []), " , ".join(meta_performers(c)), folder_hint(c),
                          str((c.get("tags") or {}).get("title", "")),
                          str((c.get("tags") or {}).get("artist", ""))])
         spaced = _norm(text)
@@ -2234,7 +2273,7 @@ class SortTab:
             if not x:
                 return c
             src = dict(c.get("source") or {})
-            if x.get("title") and not src.get("title"):
+            if x.get("title") and (not src.get("title") or src.get("video_id")):
                 src["title"] = x["title"]
             if x.get("date") and not src.get("uploaded"):
                 src["uploaded"] = x["date"].replace("-", "")
@@ -2294,11 +2333,13 @@ class SortTab:
             def work():
                 for i, (c, who) in enumerate(todo):
                     title = scene_name(c, who) or _deslug(os.path.splitext(c["name"])[0])
-                    if NOT_A_TITLE.match(title or "x"):
+                    if NOT_A_TITLE.match(title or "x") and not (c.get("source") or {}).get("video_id"):
                         q.put((i, c, None))
                         continue
                     try:
-                        q.put((i, c, scene_lookup.lookup(title, c.get("duration", 0), who, known)))
+                        vid = (c.get("source") or {}).get("video_id", "") \
+                            if (c.get("source") or {}).get("site") == "Eporner" else ""
+                        q.put((i, c, scene_lookup.lookup(title, c.get("duration", 0), who, known, vid)))
                     except Exception:  # noqa: BLE001
                         q.put((i, c, None))
                 q.put(None)
@@ -2606,6 +2647,12 @@ def selftest(ffmpeg: str) -> int:
     os.makedirs(os.path.join(kd, "720p"))
     shutil.copy(c, os.path.join(kd, "720p", "x.mp4"))
     checks["learns known performers"] = learn_known_performers([kd]) == ["Ann Lee"]
+    dn = {"name": "EPORNER.COM - [0qMwh76Nj5p] Baby Cakes Bounces On A Big Ball (720).mp4",
+          "path": "/x/baby cakes/EPORNER.COM - [0qMwh76Nj5p] Baby Cakes Bounces On A Big Ball (720).mp4"}
+    dn["source"] = find_source(dn["path"], {}, {})
+    checks["reads site download names"] = dn["source"].get("video_id") == "0qMwh76Nj5p" and \
+        dn["source"].get("site") == "Eporner" and scene_name(dn, "Baby Cakes") == "Bounces On A Big Ball" \
+        and folder_hint(dn) == "Baby Cakes"
     checks["file name isn't a title"] = scene_name({"name": "different.mp4", "tags": {"title": "different.mp4"}},
                                                     "Jane Doe") == "Different"
     checks["reads performers from metadata"] = meta_performers({"tags": {
