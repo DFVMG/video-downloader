@@ -121,6 +121,7 @@ def record_download(info: dict, page_url: str = ""):
         "uploader": info.get("uploader") or info.get("channel") or info.get("creator") or "",
         "title": info.get("title") or "",
         "uploaded": info.get("upload_date") or "",
+        "cast": [str(x) for x in (info.get("cast") or [])][:12],
         "artist": info.get("artist") or "",
         "track": info.get("track") or "",
         "release_year": info.get("release_year") or "",
@@ -180,7 +181,7 @@ def find_source(path: str, tags: dict, sources: dict | None = None) -> dict:
         return {"url": hit.get("url", ""), "site": hit.get("site", ""),
                 "uploader": hit.get("uploader", ""), "title": hit.get("title", ""),
                 "uploaded": hit.get("uploaded", ""), "how": "downloaded with this app",
-                "artist": hit.get("artist", ""), "track": hit.get("track", ""),
+                "artist": hit.get("artist", ""), "track": hit.get("track", ""), "cast": hit.get("cast", []),
                 "release_year": hit.get("release_year", "")}
     for key in ("purl", "comment", "description", "url", "website"):
         m = re.search(r"https?://\S+", str(tags.get(key, "")))
@@ -726,7 +727,7 @@ def undo_last_sort() -> tuple[int, list]:
 
 def _next_number(folder: str, name: str) -> int:
     """1 + the highest Name_NN already in the folder."""
-    rx = re.compile(r"^" + re.escape(name) + r"_(\d+)(?: \(\d+\))*\.[^.]+$", re.IGNORECASE)
+    rx = re.compile(r"^" + re.escape(name) + r"_(\d+)(?:_[\d-]+)?(?: \(\d+\))*\.[^.]+$", re.IGNORECASE)
     hi = 0
     try:
         for f in os.listdir(folder):
@@ -780,8 +781,12 @@ def scene_name(c: dict, model: str, others=()) -> str:
             t = re.sub(r"(?i)\s+(?:with|and|&|feat\.?|ft\.?|,|-)\s*$", "", t.strip())
         t = re.sub(r"\s{2,}", " ", t).strip(" -–—:|.,_")
         t = re.sub(r"(?i)[\s(]*\b(19|20)\d{2}\)?$", "", t).strip(" -–—:|.,_(")   # year goes at the end anyway
-        if re.fullmatch(r"(?i)" + re.escape(safe_folder_name(model)) + r"[ _]\d+(?: \((?:19|20)\d{2}\))?", raw or ""):
+        own = re.escape(safe_folder_name(model)) if model else "^$"
+        if re.fullmatch(r"(?i)" + own + r"[ _]\d+(?:[ _](?:\((?:19|20)\d{2}\)|[\d-]{4,10}))?", raw or ""):
             continue                                       # one of our own Name_01 names
+        m_own = re.fullmatch(r"(?i)" + own + r"_(.+?)(?:_((?:19|20)\d{2}(?:-\d{2}-\d{2})?))?", raw or "")
+        if m_own:
+            t = m_own.group(1)                             # Name_Scene_Date -> Scene
         if len(re.sub(r"[^A-Za-z]", "", t)) >= 3 and not NOT_A_TITLE.match(t):
             if t == t.lower():
                 t = " ".join(w[:1].upper() + w[1:] for w in t.split())
@@ -789,26 +794,36 @@ def scene_name(c: dict, model: str, others=()) -> str:
     return ""
 
 
-def year_made(c: dict) -> str:
-    """Year the clip was produced: the file's date tag, else when the site published it."""
+def date_made(c: dict) -> str:
+    """When the clip was produced: YYYY-MM-DD when known (the file's date tag, else the day
+    the site published it), otherwise just the year, otherwise ''."""
     tags = c.get("tags") or {}
-    for v in (tags.get("date"), tags.get("year"), tags.get("com.apple.quicktime.creationdate"),
+    this_year = time.localtime().tm_year
+    for v in (tags.get("date"), tags.get("com.apple.quicktime.creationdate"), tags.get("year"),
               (c.get("source") or {}).get("uploaded")):
-        m = re.match(r"((?:19|20)\d{2})", str(v or ""))
-        if m and int(m.group(1)) <= time.localtime().tm_year:
+        v = str(v or "")
+        m = re.match(r"((?:19|20)\d{2})-?(\d{2})-?(\d{2})", v)
+        if m and int(m.group(1)) <= this_year:
+            return f"{m.group(1)}-{m.group(2)}-{m.group(3)}"
+        m = re.match(r"((?:19|20)\d{2})", v)
+        if m and int(m.group(1)) <= this_year:
             return m.group(1)
     for raw in ((c.get("source") or {}).get("title", ""), c.get("name", "")):
         m = re.search(r"[\(\[\s_.-]((?:19|20)\d{2})[\)\]\s_.-]", f" {raw} ")
-        if m and 1990 <= int(m.group(1)) <= time.localtime().tm_year:
+        if m and 1990 <= int(m.group(1)) <= this_year:
             return m.group(1)
     return ""
 
 
+def year_made(c: dict) -> str:
+    return date_made(c)[:4]
+
+
 def plan_naming(clips: list[dict], parent: str, name: str, scenes: bool = True,
                 others=()) -> list[tuple[str, str]]:
-    """Move clips into parent/<name>/ named 'Name - Scene (Year).ext'. A clip with no
-    scene name becomes 'Name_01 (Year).ext', numbered on from any already there.
-    With scenes=False every clip is Name_01, Name_02 ..."""
+    """Move clips into parent/<name>/ named 'Performer_Scene Title_YYYY-MM-DD.ext'.
+    No scene title -> 'Performer_01_YYYY-MM-DD.ext' (numbered on from any already there).
+    No date -> the date part is left off. scenes=False -> 'Performer_01', 'Performer_02' ..."""
     name = safe_folder_name(name)
     folder = os.path.join(parent, name)
     n = _next_number(folder, name)
@@ -817,18 +832,18 @@ def plan_naming(clips: list[dict], parent: str, name: str, scenes: bool = True,
     bad = r'[/:\\\x00-\x1f]'
     for c in sorted(clips, key=lambda c: (c.get("mtime", 0), c["name"])):
         ext = os.path.splitext(c["name"])[1].lower()
-        scene = re.sub(bad, "-", scene_name(c, name, others)) if scenes else ""
-        year = year_made(c) if scenes else ""
-        y = f" ({year})" if year else ""
+        scene = re.sub(bad, "-", scene_name(c, name, others)).replace("_", " ") if scenes else ""
+        when = date_made(c) if scenes else ""
+        tail = f"_{when}" if when else ""
         if scene:
-            stem = f"{name} - {scene}{y}"
+            stem = f"{name}_{scene}{tail}"
             to, k = os.path.join(folder, stem + ext), 2
             while to in taken or (os.path.exists(to) and os.path.abspath(to) != os.path.abspath(c["path"])):
                 to = os.path.join(folder, f"{stem} ({k}){ext}")
                 k += 1
         else:
             while True:
-                to = os.path.join(folder, f"{name}_{n:0{width}d}{y}{ext}")
+                to = os.path.join(folder, f"{name}_{n:0{width}d}{tail}{ext}")
                 n += 1
                 if to not in taken and not os.path.exists(to):
                     break
@@ -881,6 +896,8 @@ def suggest_names(clips: list[dict], limit: int = 60) -> list[tuple[str, int]]:
         src = c.get("source") or {}
         texts = [src.get("title", ""), str((c.get("tags") or {}).get("title", "")),
                  _deslug(os.path.splitext(c.get("name", ""))[0])]
+        for who in src.get("cast") or []:
+            add(str(who), i, sure=True)
         up = (src.get("uploader") or "").strip()
         if up and len(up.split()) <= 3:
             add(up, i, sure=True)
@@ -933,6 +950,7 @@ def match_names(clips: list[dict], names: list[str]) -> tuple[dict, list[dict]]:
     for c in clips:
         src = c.get("source") or {}
         text = " ".join([os.path.splitext(c["name"])[0], src.get("title", ""), src.get("uploader", ""),
+                         " , ".join(src.get("cast") or []),
                          str((c.get("tags") or {}).get("title", "")),
                          str((c.get("tags") or {}).get("artist", ""))])
         spaced = _norm(text)
@@ -1263,7 +1281,7 @@ class SortTab:
         ttk.Button(namef, text="Name selected clips…", command=self._name_selected).pack(side="left", padx=4)
         ttk.Button(namef, text="Find names in titles…", command=self._names_from_titles).pack(side="left")
         ttk.Button(namef, text="Identify music…", command=self._identify_music).pack(side="left", padx=4)
-        ttk.Label(namef, text="  a folder per name, files named  Model - Scene (Year)",
+        ttk.Label(namef, text="  a folder per name, files named  Performer_Scene_Date",
                   foreground="#888").pack(side="left")
         srt.columnconfigure(3, weight=1)
 
@@ -1987,8 +2005,8 @@ class SortTab:
         win.title("Preview")
         win.geometry("880x480")
         ttk.Label(win, text=title, font=("TkDefaultFont", 13, "bold")).pack(anchor="w", padx=10, pady=(10, 2))
-        ttk.Label(win, text=f"Into {dest_label}.  Named  Model - Scene (Year);  clips with no scene name "
-                            "become Model_01 (Year).", foreground="#666").pack(anchor="w", padx=10)
+        ttk.Label(win, text=f"Into {dest_label}.  Named  Performer_Scene_Date;  clips with no scene name "
+                            "become Performer_01_Date.", foreground="#666").pack(anchor="w", padx=10)
         tv = ttk.Treeview(win, columns=("new",), show="tree headings")
         tv.heading("#0", text="Now")
         tv.heading("new", text="New name")
@@ -2353,13 +2371,17 @@ def selftest(ffmpeg: str) -> int:
     ndone, nfail = do_sort(nplan, copy=True, root=os.path.join(t, "Named"))
     again = plan_naming([ib], os.path.join(t, "Named"), "Jane Doe")
     named = sorted(os.listdir(os.path.join(t, "Named", "Jane Doe")))
-    checks["naming"] = not nfail and named == ["Jane Doe - Clip A.mp4", "Jane Doe - Different.mp4"] \
-        and os.path.basename(again[0][1]) == "Jane Doe - Clip A Small Copy.webm"
+    checks["naming"] = not nfail and named == ["Jane Doe_Clip A.mp4", "Jane Doe_Different.mp4"] \
+        and os.path.basename(again[0][1]) == "Jane Doe_Clip A Small Copy.webm"
     plain = plan_naming([ia, ic], os.path.join(t, "Named"), "Jane Doe", scenes=False)
     checks["numbered names"] = [os.path.basename(d) for _, d in plain] == ["Jane Doe_01.mp4", "Jane Doe_02.mp4"]
     checks["scene + year"] = scene_name({"name": "x.mp4", "source": {"title": "Jane Doe in Pool Party - xHamster",
                                                                       "uploaded": "20190312"}}, "Jane Doe") \
-        == "Pool Party" and year_made({"name": "x.mp4", "source": {"uploaded": "20190312"}}) == "2019"
+        == "Pool Party" and date_made({"name": "x.mp4", "source": {"uploaded": "20190312"}}) == "2019-03-12" \
+        and os.path.basename(plan_naming([{"name": "x.mp4", "path": "/nowhere/x.mp4", "mtime": 0, "source": {
+            "title": "Jane Doe in Pool Party", "uploaded": "20190312"}}], "/nowhere2", "Jane Doe")[0][1]) \
+        == "Jane Doe_Pool Party_2019-03-12.mp4" \
+        and scene_name({"name": "Jane Doe_Pool Party_2019-03-12.mp4"}, "Jane Doe") == "Pool Party"
     m, left = match_names([dict(ia, name="Jane_Doe scene 2.mp4"), dict(ib, name="janedoe-xyz.mp4"),
                            dict(ic, name="other.mp4")], ["Jane Doe", "Sam"])
     checks["name matching"] = len(m["Jane Doe"]) == 2 and not m["Sam"] and len(left) == 1
