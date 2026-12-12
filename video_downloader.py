@@ -217,6 +217,12 @@ IFRAME_SKIP = ("doubleclick", "googletag", "googlesyndication", "facebook.com/pl
                "twitter.com/widgets", "recaptcha", "about:blank", "disqus", "chat")
 
 
+# How many stream / player candidates to try when digging a video out of a page.
+# More than the old hard-coded 6: the real stream isn't always near the top
+# of a page (playlists rarely called "master", several previews, etc.).
+MAX_STREAM_TRIES = 24
+MAX_IFRAME_TRIES = 12
+
 FROZEN = getattr(sys, "frozen", False)   # True when running as the packaged .app
 BROWSER_APPS = (   # (cookie name, app bundles that mean it's installed) - Firefox first: no Keychain prompt
     ("firefox", ("Firefox.app",)),
@@ -582,6 +588,14 @@ class DownloaderApp:
         except (tk.TclError, ValueError, AttributeError):
             return 3
 
+    def _stream_speed(self) -> int:
+        """How many chunks of a streamed (HLS/DASH) video download at once.
+        More = faster, but a few servers rate-limit aggressive fetching."""
+        try:
+            return max(1, min(16, int(self.stream_speed_var.get())))
+        except (tk.TclError, ValueError, AttributeError):
+            return 8
+
     # ---------- UI ----------
     def _build_ui(self):
         pad = {"padx": 10, "pady": 6}
@@ -781,6 +795,10 @@ class DownloaderApp:
         self.parallel_var = tk.IntVar(value=int(load_setting("video_parallel", 3) or 3))
         ttk.Spinbox(qb, from_=1, to=8, width=3, textvariable=self.parallel_var,
                     command=self._on_parallel).pack(side="left")
+        ttk.Label(qb, text="Chunks at once:").pack(side="left", padx=(18, 4))
+        self.stream_speed_var = tk.IntVar(value=int(load_setting("stream_speed", 8) or 8))
+        ttk.Spinbox(qb, from_=1, to=16, width=3, textvariable=self.stream_speed_var,
+                    command=self._on_stream_speed).pack(side="left")
         self.q_count_var = tk.StringVar(value="")
         ttk.Label(qb, textvariable=self.q_count_var, foreground="#666").pack(side="right")
 
@@ -905,7 +923,7 @@ class DownloaderApp:
             "progress_hooks": [self._hook],
             "postprocessor_hooks": [self._pp_hook],
             "windowsfilenames": True,
-            "concurrent_fragment_downloads": 4,   # faster for streamed (chunked) video
+            "concurrent_fragment_downloads": self._stream_speed(),   # streamed (chunked) video
             "retries": 10,
             "fragment_retries": 10,
         }
@@ -987,6 +1005,9 @@ class DownloaderApp:
     def _on_parallel(self):
         save_setting("video_parallel", self._max_parallel())
         self._kick()                       # raising the limit starts more right away
+
+    def _on_stream_speed(self):
+        save_setting("stream_speed", self._stream_speed())
 
     def _kick(self):
         """Start waiting links until 'Download at once' downloads are running."""
@@ -1255,9 +1276,14 @@ class DownloaderApp:
         "xhcdn.com": "https://xhamster.com/",
         "xhpingcdn.com": "https://xhamster.com/",
         "xvideos-cdn.com": "https://www.xvideos.com/",
+        "xnxx-cdn.com": "https://www.xnxx.com/",   # XNXX video CDN (hls-cdn*.xnxx-cdn.com)
+        "phncdn.com": "https://www.pornhub.com/",   # PornHub video CDN (di./cv./ev./video-hw.)
+        "rdtcdn.com": "https://www.redtube.com/",   # RedTube video CDN (ev-*.rdtcdn.com)
+        "ypncdn.com": "https://www.youporn.com/",   # YouPorn video CDN (ev-*.ypncdn.com)
         "vimeocdn.com": "https://vimeo.com/",
         "dmcdn.net": "https://www.dailymotion.com/",
         "ttvnw.net": "https://www.twitch.tv/",
+        "sb-cd.com": "https://spankbang.com/",   # SpankBang video CDN (hls-*.sb-cd.com)
     }
     DIRECT_MEDIA_RE = re.compile(r"\.(m3u8|mpd|mp4|m4v|webm|mov|ts|m4s)(\?|$|/)", re.I)
 
@@ -1742,8 +1768,34 @@ class DownloaderApp:
             return -1
 
     @staticmethod
+    def _decode_obfuscated(page: str) -> str:
+        """Some players hide the stream URL behind JavaScript's atob() (base64).
+        Decode those so the normal stream regexes can see them. Returns the decoded
+        text (may be empty), which is added to the page before scanning."""
+        import base64
+        decoded: list[str] = []
+        for m in re.finditer(r"atob\(\s*['\"]([A-Za-z0-9+/=_\-]+)['\"]\s*\)", page):
+            tok = m.group(1).strip("=")
+            if not tok:
+                continue
+            for variant in (tok, tok.replace("-", "+").replace("_", "/")):
+                for decoder in (base64.b64decode, base64.urlsafe_b64decode):
+                    try:
+                        blob = decoder(variant + "=" * (-len(variant) % 4)).decode("utf-8", "replace")
+                    except Exception:  # noqa: BLE001 - bad/tampered base64: skip it
+                        continue
+                    if re.search(r"\.(?:m3u8|mpd|mp4|webm|m4v)\b", blob, re.I):
+                        decoded.append(blob)
+                        break
+                else:
+                    continue
+                break
+        return "\n".join(decoded)
+
+    @staticmethod
     def _find_streams(page: str, base: str) -> tuple[list[str], list[str]]:
         text = page.replace("\\/", "/").replace("\\u0026", "&").replace("\\u002F", "/")
+        text += "\n" + DownloaderApp._decode_obfuscated(page)
         found: list[str] = []
         for m in ABS_MEDIA_RE.finditer(text):
             found.append(html.unescape(m.group(0)))
@@ -1752,13 +1804,23 @@ class DownloaderApp:
             if cand.startswith(("http", "//", "/", "./", "../")) or "/" in cand:
                 found.append(urljoin(base, cand))
 
-        def rank(u: str) -> int:
+        # The absolute-URL regex matches "..._TPL_.av1.mp4" and, in a second pass,
+        # its real "..._TPL_.av1.mp4.m3u8" tail. Drop the truncated head so we don't
+        # waste a download attempt on a non-existent ".mp4" file.
+        found_set = set(found)
+        found = [u for u in found if not (u + ".m3u8" in found_set or u + ".mpd" in found_set)]
+
+        def rank(u: str) -> tuple:
             lu = u.lower()
             if ".m3u8" in lu:
-                return 0 if ("master" in lu or "playlist" in lu or "index" in lu) else 1
-            if ".mpd" in lu:
-                return 2
-            return 3
+                kind = 0 if ("master" in lu or "playlist" in lu or "index" in lu) else 1
+            elif ".mpd" in lu:
+                kind = 2
+            else:
+                kind = 3
+            m = re.search(r"(\d{3,4})p", lu)
+            res = int(m.group(1)) if m else 0
+            return (kind, -res)   # full-video manifests first, then highest resolution
 
         seen, media = set(), []
         for u in sorted(found, key=rank):
@@ -1854,7 +1916,7 @@ class DownloaderApp:
 
         found_preview = False
         # 1) Direct stream/video URLs found in the page
-        for stream in media[:6]:
+        for stream in media[:MAX_STREAM_TRIES]:
             if self.cancel_requested:
                 return
             self.msg_queue.put(("log", f"   Trying stream: {stream[:90]}"))
@@ -1886,7 +1948,7 @@ class DownloaderApp:
             return
 
         # 2) Embedded players (Vimeo, JW Player, Brightcove, etc.)
-        for frame in iframes[:6]:
+        for frame in iframes[:MAX_IFRAME_TRIES]:
             if self.cancel_requested:
                 return
             self.msg_queue.put(("log", f"   Trying embedded player: {frame[:90]}"))
