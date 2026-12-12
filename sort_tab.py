@@ -1470,7 +1470,7 @@ class SortTab:
                                                                                 padx=(10, 0), pady=(6, 0))
         tf = ttk.Frame(right)
         tf.pack(fill="both", expand=True, padx=(10, 0))
-        self.info = tk.Text(tf, wrap="word", height=30 if compact else 12, width=34, borderwidth=0,
+        self.info = tk.Text(tf, wrap="word", height=40 if compact else 12, width=34, borderwidth=0,
                             highlightthickness=0, font=("TkDefaultFont", 12), padx=8, pady=8)
         isb = ttk.Scrollbar(tf, command=self.info.yview)
         self.info.configure(yscrollcommand=isb.set)
@@ -1524,6 +1524,8 @@ class SortTab:
                   foreground="#888").pack(side="left")
         srt.columnconfigure(3, weight=1)
 
+        if not self.open_in_clips:
+            srt.grid_remove()          # standalone app: no sort/duplicate/naming buttons - Update clips does it
         self.status_var = tk.StringVar(value="" if self.helper else
                                        "Picture recognition helper not found - details, sources and "
                                        "duplicates still work.")
