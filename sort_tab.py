@@ -881,23 +881,26 @@ class SortTab:
         start = self.load_setting("sort_folder", None) or \
             (self.clips_folder() if self.clips_folder else clips_tab.DEFAULT_FOLDER)
         self.folder_var = tk.StringVar(value=start)
-        ttk.Entry(top, textvariable=self.folder_var, width=30).pack(side="left", padx=4, fill="x", expand=True)
+        fe = ttk.Entry(top, textvariable=self.folder_var, width=30)
+        fe.pack(side="left", padx=4, fill="x", expand=True)
+        fe.bind("<Return>", lambda e: self.start())
         ttk.Button(top, text="Choose…", command=self._choose).pack(side="left")
         self.sub_var = tk.BooleanVar(value=self.load_setting("sort_subfolders", True))
         ttk.Checkbutton(top, text="Include subfolders", variable=self.sub_var,
                         command=lambda: self.save_setting("sort_subfolders", self.sub_var.get())
                         ).pack(side="left", padx=8)
+        prog = ttk.Frame(f)
+        prog.grid(row=1, column=0, sticky="ew", padx=10, pady=(2, 4))
+        style = ttk.Style()
+        style.configure("Go.TButton", font=("TkDefaultFont", 13, "bold"))
+        self.go_btn = ttk.Button(prog, text="▶  Identify clips", style="Go.TButton", command=self.start)
+        self.go_btn.pack(side="left")
+        self.stop_btn = ttk.Button(prog, text="Stop", command=self.stop, state="disabled")
+        self.stop_btn.pack(side="left", padx=(4, 8))
         self.look_var = tk.BooleanVar(value=self.load_setting("sort_look_inside", True))
-        ttk.Checkbutton(top, text="Look inside (tags, people, text, sounds)", variable=self.look_var,
+        ttk.Checkbutton(prog, text="Look inside", variable=self.look_var,
                         command=lambda: self.save_setting("sort_look_inside", self.look_var.get())
                         ).pack(side="left", padx=(0, 8))
-        self.go_btn = ttk.Button(top, text="Identify clips", command=self.start)
-        self.go_btn.pack(side="left")
-        self.stop_btn = ttk.Button(top, text="Stop", command=self.stop, state="disabled")
-        self.stop_btn.pack(side="left", padx=(4, 0))
-
-        prog = ttk.Frame(f)
-        prog.grid(row=1, column=0, sticky="ew", padx=10)
         self.bar = ttk.Progressbar(prog, mode="determinate", maximum=1)
         self.bar.pack(side="left", fill="x", expand=True)
         ttk.Label(prog, text="  Show:").pack(side="left")
@@ -937,6 +940,10 @@ class SortTab:
         self.tree.bind("<<TreeviewSelect>>", lambda e: self._show())
         self.tree.bind("<Double-1>", lambda e: self._open_clips())
         self.sort_col, self.sort_rev = "name", False
+        self.empty = ttk.Label(left, text="Choose a folder - its clips are identified automatically.\n"
+                                          "(Or click ▶ Identify clips.)", foreground="#888", justify="center")
+        self.empty.place(relx=0.5, rely=0.4, anchor="center")
+        self._then = None
 
         self.preview = tk.Label(right, background="#1c1c1e", borderwidth=0, width=360, height=203)
         self.preview.pack(anchor="nw", padx=(8, 0))
@@ -1016,6 +1023,19 @@ class SortTab:
         if d:
             self.folder_var.set(d)
             self.save_setting("sort_folder", d)
+            self.start()
+
+    def _need_items(self, then) -> bool:
+        """True if clips are identified. If not, identifies them and runs `then` afterwards."""
+        if self.busy:
+            self._then = then
+            self.status_var.set("Still identifying - that will open when it finishes.")
+            return False
+        if self.items:
+            return True
+        self._then = then
+        self.start()
+        return False
 
     def _choose_dest(self):
         d = filedialog.askdirectory(initialdir=self.dest_var.get() or self.folder_var.get())
@@ -1024,7 +1044,9 @@ class SortTab:
             self.save_setting("sort_dest", d)
 
     # ---------- identifying ----------
-    def start(self):
+    def start(self, then=None):
+        if then:
+            self._then = then
         if self.busy:
             return
         folder = self.folder_var.get()
@@ -1041,6 +1063,8 @@ class SortTab:
         self.stop_btn.config(state="normal")
         self.items = {}
         self._populate()
+        self.empty.config(text="Identifying clips…")
+        self.empty.place(relx=0.5, rely=0.4, anchor="center")
         self.status_var.set("Looking for clips…")
         threading.Thread(target=self._worker, args=(self.gen, folder, self.sub_var.get(),
                                                     self.look_var.get()), daemon=True).start()
@@ -1051,6 +1075,7 @@ class SortTab:
         self.go_btn.config(state="normal")
         self.stop_btn.config(state="disabled")
         self.status_var.set("Stopped.")
+        self._then = None
 
     def _cache_key(self, path, st):
         return f"{path}|{st.st_size}|{int(st.st_mtime)}"
@@ -1147,6 +1172,11 @@ class SortTab:
                     groups = group_duplicates(list(self.items.values()))
                     changed = True
                     self._summary(groups)
+                    if not self.items:
+                        self.empty.config(text="No video or audio clips in that folder.")
+                    then, self._then = self._then, None
+                    if then and self.items:
+                        self.parent.after(300, then)
         except queue.Empty:
             pass
         if changed:
@@ -1256,6 +1286,8 @@ class SortTab:
         keep = [i for i in sel if self.tree.exists(i)]
         if keep:
             self.tree.selection_set(keep)
+        if self.tree.get_children():
+            self.empty.place_forget()
 
     def _selected(self):
         return [self.items[i] for i in self.tree.selection() if i in self.items]
@@ -1315,6 +1347,8 @@ class SortTab:
             self.status_var.set("No link is known for that clip.")
 
     def _select_extras(self):
+        if not self._need_items(self._select_extras):
+            return
         ids = [i for i in self.tree.get_children()
                if self.items[i].get("dup") and not self.items[i].get("dup_keep")]
         if not ids:
@@ -1325,6 +1359,8 @@ class SortTab:
         self.status_var.set(f"Selected {len(ids)} extra copies.")
 
     def _trash_extras(self):
+        if not self._need_items(self._trash_extras):
+            return
         extras = [c for c in self.items.values() if c.get("dup") and not c.get("dup_keep")]
         if not extras:
             messagebox.showinfo("Duplicates", "No extra copies found." if self.items else
@@ -1357,8 +1393,7 @@ class SortTab:
             self.on_sorted()
 
     def _preview_sort(self):
-        if self.busy:
-            messagebox.showinfo("Sort", "Wait for identifying to finish first.")
+        if not self._need_items(self._preview_sort):
             return
         clips = self._selected() if self.which_var.get() == "sel" else self._shown()
         if not clips:
@@ -1451,8 +1486,7 @@ class SortTab:
         threading.Thread(target=work, daemon=True).start()
 
     def _names_from_titles(self):
-        if self.busy:
-            messagebox.showinfo("Find names", "Wait for identifying to finish first.")
+        if not self._need_items(self._names_from_titles):
             return
         clips = self._selected() if self.which_var.get() == "sel" else self._shown()
         if not clips:
@@ -1531,8 +1565,7 @@ class SortTab:
         box.focus_set()
 
     def _identify_music(self):
-        if self.busy:
-            messagebox.showinfo("Identify music", "Wait for identifying to finish first.")
+        if not self._need_items(self._identify_music):
             return
         clips = self._selected() if self.which_var.get() == "sel" else self._shown()
         clips = [c for c in clips if c.get("has_audio")]
