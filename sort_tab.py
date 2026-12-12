@@ -50,7 +50,7 @@ APP_SUPPORT = clips_tab.APP_SUPPORT
 CACHE_PATH = os.path.join(APP_SUPPORT, "identify-cache.json")
 SOURCES_PATH = os.path.join(APP_SUPPORT, "download-sources.json")
 UNDO_PATH = os.path.join(APP_SUPPORT, "last-sort.json")
-ENGINE_VERSION = 4                      # bump to make old cached results be redone
+ENGINE_VERSION = 5                      # bump to make old cached results be redone
 FP_POINTS = (0.08, 0.27, 0.5, 0.73, 0.92)
 VISION_POINTS = (0.15, 0.5, 0.85)
 
@@ -167,6 +167,63 @@ FILENAME_HINTS = (
 )
 
 
+def spotlight_meta(path: str) -> dict:
+    """Title, authors, description and keywords macOS keeps for a file (Finder's Get Info)."""
+    if sys.platform != "darwin":
+        return {}
+    out = {}
+    try:
+        r = subprocess.run(["mdls", "-name", "kMDItemTitle", "-name", "kMDItemAuthors", "-name",
+                            "kMDItemDescription", "-name", "kMDItemKeywords", "-name", "kMDItemComment",
+                            "-name", "kMDItemFinderComment", "-name", "kMDItemPerformers", path],
+                           capture_output=True, text=True, timeout=10)
+    except Exception:  # noqa: BLE001
+        return out
+    for key, val in re.findall(r"kMDItem(\w+)\s*=\s*(\([^)]*\)|\"[^\"]*\"|\S+)", r.stdout or ""):
+        if val == "(null)":
+            continue
+        items = re.findall(r'"([^"]*)"', val) or [val.strip("() ")]
+        items = [x.strip() for x in items if x.strip()]
+        if items:
+            out[key.lower()] = items
+    return out
+
+
+PERFORMER_TAGS = ("performer", "performers", "actor", "actors", "cast", "starring", "artist", "album_artist",
+                  "author", "authors", "com.apple.quicktime.artist", "com.apple.quicktime.author",
+                  "model", "models", "pornstar", "pornstars")
+CREDIT_RX = re.compile(r"(?i)\b(?:starring|featuring|feat\.?|cast|pornstars?|models?|performers?|actress(?:es)?)"
+                       r"\s*[:\-]\s*([^\n|;]{3,120})")
+
+
+def meta_performers(c: dict) -> list[str]:
+    """Performer names written in the file's own metadata (tags, comments, Get Info)."""
+    tags = c.get("tags") or {}
+    spot = c.get("spotlight") or {}
+    raw = []
+    for k in PERFORMER_TAGS:
+        if tags.get(k):
+            raw.append(tags[k])
+    for k in ("authors", "performers"):
+        raw += spot.get(k, [])
+    for k in ("comment", "description", "synopsis", "keywords", "com.apple.quicktime.description",
+              "com.apple.quicktime.comment"):
+        for m in CREDIT_RX.finditer(str(tags.get(k, ""))):
+            raw.append(m.group(1))
+    for k in ("comment", "findercomment", "description"):
+        for v in spot.get(k, []):
+            for m in CREDIT_RX.finditer(v):
+                raw.append(m.group(1))
+    out = []
+    for r in raw:
+        for part in re.split(r"\s*(?:,|;|/|&|\band\b|\+)\s*", str(r)):
+            part = part.strip(" .\"'")
+            if 3 <= len(part) <= 40 and 1 <= len(part.split()) <= 4 and not re.search(r"\d|https?:", part) \
+                    and part.lower() not in NAME_STOP and part not in out:
+                out.append(part)
+    return out[:8]
+
+
 def find_source(path: str, tags: dict, sources: dict | None = None) -> dict:
     sources = _load_json(SOURCES_PATH, {}) if sources is None else sources
     name = os.path.basename(path)
@@ -264,9 +321,9 @@ def details(ffprobe: str, path: str) -> dict:
                 pass
             if d["rotation"] in (90, 270):
                 d["width"], d["height"] = d["height"], d["width"]
-            for k in ("creation_time",):
-                if st.get(k) and not tags.get(k):
-                    tags[k] = st[k]
+            for k, v in st.items():
+                if v and k not in tags and k not in ("handler_name", "vendor_id", "language", "encoder"):
+                    tags[k] = v
         elif s.get("codec_type") == "audio" and not d["has_audio"]:
             d["has_audio"] = True
             d["acodec"] = s.get("codec_name") or ""
@@ -536,6 +593,10 @@ def identify(ffmpeg: str, ffprobe: str, helper: str | None, path: str, sources: 
     c["res"] = res_class(c["width"], c["height"]) if c["has_video"] else "Audio only"
     c["orient"] = orientation(c["width"], c["height"]) if c["has_video"] else ""
     c["length"] = length_bucket(c["duration"])
+    c["spotlight"] = spotlight_meta(path)
+    st_title = (c["spotlight"].get("title") or [""])[0]
+    if st_title and not c["tags"].get("title"):
+        c["tags"]["title"] = st_title
     c["source"] = find_source(path, c["tags"], sources)
     c["qhash"] = quick_hash(path)
     c["fp"] = fingerprint(ffmpeg, path, c["duration"]) if c["has_video"] else []
@@ -896,7 +957,7 @@ def suggest_names(clips: list[dict], limit: int = 60) -> list[tuple[str, int]]:
         src = c.get("source") or {}
         texts = [src.get("title", ""), str((c.get("tags") or {}).get("title", "")),
                  _deslug(os.path.splitext(c.get("name", ""))[0])]
-        for who in src.get("cast") or []:
+        for who in list(src.get("cast") or []) + meta_performers(c):
             add(str(who), i, sure=True)
         up = (src.get("uploader") or "").strip()
         if up and len(up.split()) <= 3:
@@ -984,7 +1045,7 @@ def match_names(clips: list[dict], names: list[str]) -> tuple[dict, list[dict]]:
     for c in clips:
         src = c.get("source") or {}
         text = " ".join([os.path.splitext(c["name"])[0], src.get("title", ""), src.get("uploader", ""),
-                         " , ".join(src.get("cast") or []),
+                         " , ".join(src.get("cast") or []), " , ".join(meta_performers(c)),
                          str((c.get("tags") or {}).get("title", "")),
                          str((c.get("tags") or {}).get("artist", ""))])
         spaced = _norm(text)
@@ -1047,6 +1108,9 @@ def describe(c: dict) -> str:
         L.append("Text on screen:  " + " | ".join(c["text"][:8]))
     if c.get("has_video") and not c.get("looked"):
         L.append("(Not looked inside - tick 'Look inside' and click Identify clips to tag what's in it.)")
+    mp = meta_performers(c)
+    if mp:
+        L.append("Performers in the file's info:  " + ", ".join(mp))
     L.append("")
     L.append("WHERE IT CAME FROM")
     if src.get("site"):
@@ -2157,12 +2221,29 @@ class SortTab:
                     out.append(n)
             return out
 
-        def find():
+        online_var = tk.BooleanVar(value=self.load_setting("fill_online", True))
+        state["extra"] = {}                       # path -> what the online lookup found
+
+        def augmented(c):
+            x = state["extra"].get(c["path"])
+            if not x:
+                return c
+            src = dict(c.get("source") or {})
+            if x.get("title") and not src.get("title"):
+                src["title"] = x["title"]
+            if x.get("date") and not src.get("uploaded"):
+                src["uploaded"] = x["date"].replace("-", "")
+            if x.get("performers"):
+                src["cast"] = list(dict.fromkeys(list(src.get("cast") or []) + x["performers"]))
+            return dict(c, source=src)
+
+        def render():
             ns = names()
             self.save_setting("sort_names", ns)
             tv.delete(*tv.get_children())
             parent = self.dest_var.get().strip() or os.path.join(self.folder_var.get(), "Sorted")
-            matches, left = match_names(clips, ns)
+            use = [augmented(c) for c in clips]
+            matches, left = match_names(use, ns)
             plan = []
             for n in ns:
                 if not matches[n]:
@@ -2172,14 +2253,69 @@ class SortTab:
                 plan += p
                 node = tv.insert("", "end", text=f"📁 {safe_folder_name(n)}   ({len(p)})", open=True)
                 for src, dst in p:
-                    tv.insert(node, "end", text=f"{os.path.basename(src)}   →   {os.path.basename(dst)}")
+                    web = "   🌐" if src in state["extra"] else ""
+                    tv.insert(node, "end", text=f"{os.path.basename(src)}   →   {os.path.basename(dst)}{web}")
             if left:
                 node = tv.insert("", "end", text=f"Not matched - left where they are ({len(left)})")
                 for c in left[:300]:
                     tv.insert(node, "end", text=c["name"])
-            state["plan"], state["parent"] = plan, parent
-            note.config(text=f"{len(plan)} clips will move into {parent}" if plan else "No matches yet.")
+            state["plan"], state["parent"], state["matches"], state["left"] = plan, parent, matches, left
+            got = len(state["extra"])
+            note.config(text=(f"{len(plan)} clips will move into {parent}" if plan else "No matches yet.")
+                        + (f"   (🌐 = {got} filled in from Eporner)" if got else ""))
             ok.config(state="normal" if plan else "disabled")
+
+        def find():
+            render()
+            self.save_setting("fill_online", online_var.get())
+            if not online_var.get():
+                return
+            import scene_lookup
+            ns = names()
+            known = list(dict.fromkeys(ns + (self.load_setting("known_performers", []) or [])))
+            todo = []
+            for n, cl in state["matches"].items():
+                for c in cl:
+                    if c["path"] in state["extra"]:
+                        continue
+                    if not scene_name(c, n, [x for x in ns if x != n]) or not date_made(c):
+                        todo.append((c, n))
+            todo += [(c, "") for c in state["left"] if c["path"] not in state["extra"]]
+            if not todo:
+                return
+            ok.config(state="disabled")
+            q = queue.Queue()
+
+            def work():
+                for i, (c, who) in enumerate(todo):
+                    title = scene_name(c, who) or _deslug(os.path.splitext(c["name"])[0])
+                    if NOT_A_TITLE.match(title or "x"):
+                        q.put((i, c, None))
+                        continue
+                    try:
+                        q.put((i, c, scene_lookup.lookup(title, c.get("duration", 0), who, known)))
+                    except Exception:  # noqa: BLE001
+                        q.put((i, c, None))
+                q.put(None)
+
+            def pump():
+                if not win.winfo_exists():
+                    return
+                try:
+                    while True:
+                        m = q.get_nowait()
+                        if m is None:
+                            render()
+                            return
+                        i, c, hit = m
+                        if hit:
+                            state["extra"][c["path"]] = hit
+                        note.config(text=f"Looking up missing details on Eporner… {i + 1} of {len(todo)}")
+                except queue.Empty:
+                    pass
+                win.after(200, pump)
+            threading.Thread(target=work, daemon=True).start()
+            pump()
 
         def go():
             plan, parent = state["plan"], state["parent"]
@@ -2199,6 +2335,7 @@ class SortTab:
         ok = ttk.Button(bar, text="Move now", command=go, state="disabled")
         ok.pack(side="right", padx=6)
         ttk.Button(bar, text="Find matches", command=find).pack(side="right")
+        ttk.Checkbutton(bar, text="Fill missing scene/date from Eporner", variable=online_var).pack(side="right", padx=8)
         win.transient(self.parent.winfo_toplevel())
         win.grab_set()
         box.focus_set()
@@ -2458,6 +2595,8 @@ def selftest(ffmpeg: str) -> int:
     os.makedirs(os.path.join(kd, "720p"))
     shutil.copy(c, os.path.join(kd, "720p", "x.mp4"))
     checks["learns known performers"] = learn_known_performers([kd]) == ["Ann Lee"]
+    checks["reads performers from metadata"] = meta_performers({"tags": {
+        "artist": "Jane Doe & Ann Lee", "comment": "Starring: Mia Rose | studio x"}}) == ["Jane Doe", "Ann Lee", "Mia Rose"]
     longer = dict(ib, width=ia["width"], height=ia["height"], duration=ia["duration"] + 5)
     checks["keeps longest when same quality"] = quality_score(longer) > quality_score(ia)
     if helper:

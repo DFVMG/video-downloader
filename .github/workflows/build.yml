@@ -178,6 +178,7 @@ jobs:
             --hidden-import cleanup \
             --hidden-import sort_tab \
             --hidden-import music \
+            --hidden-import scene_lookup \
             ${AI_ARGS[@]+"${AI_ARGS[@]}"} \
             --collect-data certifi \
             video_downloader.py
