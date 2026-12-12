@@ -1235,7 +1235,7 @@ def plan_details_rename(clips: list[dict]) -> list[tuple[str, str]]:
         if os.path.splitext(c["name"])[1].lower() in (".webp", ".gif", ".apng") and (c.get("duration") or 0) < 1:
             continue                                    # a still picture, not a clip
         folder = os.path.dirname(c["path"])
-        new = movie_name(c) if is_movie(c) else details_name(c)
+        new = tv_name(c) if is_tv(c) else movie_name(c) if is_movie(c) else details_name(c)
         stem, ext = os.path.splitext(new)
         to, k = os.path.join(folder, new), 2
         while (to in taken or os.path.exists(to)) and os.path.abspath(to) != os.path.abspath(c["path"]):
@@ -1306,6 +1306,51 @@ def movie_name(c: dict) -> str:
         q = {"4K": "2160", "2K": "1440", "8K": "4320"}.get(quality_label(c.get("width", 0), c.get("height", 0)),
                                                            quality_label(c.get("width", 0), c.get("height", 0)).rstrip("p"))
     return "_".join(x for x in (title, year, q) if x) + ext
+
+
+TV_EP = re.compile(r"(?i)(?<![a-z0-9])(?:s(\d{1,2})[ ._-]?e(\d{1,3})(?:[ ._-]?e?\d{1,3})*|(\d{1,2})x(\d{2,3}))(?![0-9])")
+OUR_TV = re.compile(r"(.+?)_S(\d{2,})_E(\d{2,})_(\d{3,4}p|\dK)(?: \(\d+\))?")
+
+
+def parse_tv_name(name: str) -> dict | None:
+    """'Killing.Eve.S01E01.1080p.BluRay.x264-YELLOWBiRD.mkv'
+    -> {'title': 'Killing Eve', 'season': 1, 'episode': 1, 'quality': '1080p'}  (None if not an episode)"""
+    stem = decode_name(os.path.splitext(name)[0])
+    own = OUR_TV.fullmatch(stem)
+    if own:
+        return {"title": own.group(1), "season": int(own.group(2)), "episode": int(own.group(3)),
+                "quality": own.group(4)}
+    m = TV_EP.search(stem)
+    if not m:
+        return None
+    season = int(m.group(1) or m.group(3))
+    episode = int(m.group(2) or m.group(4))
+    qm = re.search(r"(?i)(?<![0-9])(\d{3,4})p(?![a-z0-9])", stem)
+    head = stem[:m.start()]
+    head = re.sub(r"\[[^\]]*\]", " ", head)
+    head = re.sub(r"[._]", " ", head)
+    head = re.sub(r"\s+", " ", head).strip(" -–—:")
+    if head and head == head.lower():
+        head = " ".join(w[:1].upper() + w[1:] for w in head.split())
+    return {"title": head, "season": season, "episode": episode,
+            "quality": (qm.group(1) + "p") if qm else ""}
+
+
+def tv_name(c: dict) -> str:
+    """'Title_S01_E01_1080p.ext' - the resolution from the name, else the picture size."""
+    ext = os.path.splitext(c["name"])[1].lower()
+    p = parse_tv_name(c["name"]) or {}
+    title = re.sub(r'[/:\\\x00-\x1f]', "-", p.get("title") or clip_title(c))
+    q = p.get("quality") or ""
+    if not q and c.get("has_video"):
+        lab = quality_label(c.get("width", 0), c.get("height", 0))
+        q = {"4K": "2160p", "2K": "1440p", "8K": "4320p"}.get(lab, lab)
+    return "_".join(x for x in (title, f"S{p.get('season', 0):02d}", f"E{p.get('episode', 0):02d}", q) if x) + ext
+
+
+def is_tv(c: dict) -> bool:
+    p = parse_tv_name(c.get("name", ""))
+    return bool(p and p["title"])
 
 
 def is_movie(c: dict) -> bool:
@@ -2471,7 +2516,8 @@ class SortTab:
             return
         self._confirm_plan(f"Rename {len(plan)} clip{'s' if len(plan) != 1 else ''} from their details", plan,
                            None, "the same folders",
-                           note="Movies: Title_Year_Quality (release info like BluRay, x264, [YTS] dropped).  "
+                           note="TV: Title_S01_E01_1080p.  Movies: Title_Year_Quality.  (Release info like "
+                                "BluRay, x264, [YTS] dropped.)  "
                                 "Clips: Performer - Title_Quality_Minutes (performer from the metadata, else the "
                                 "folder's name).  They stay in the same folder.",
                            ok_text="Rename")
@@ -2998,6 +3044,16 @@ def selftest(ffmpeg: str) -> int:
         not folder_hint({"path": "/a/Book Covers/x.mp4"}) and not folder_hint({"path": "/a/fat guy/x.mp4"}) and \
         not folder_hint({"path": "/a/Full Film/x.mp4"}) and folder_hint({"path": "/a/cassie lenior/x.mp4"}) == \
         "Cassie Lenior" and not folder_hint({"path": "/a/untitled folder/x.mp4"})
+    tv = [("Killing.Eve.S01E01.1080p.BluRay.x264-YELLOWBiRD.mkv", "Killing Eve_S01_E01_1080p.mkv"),
+          ("the.office.us.s03e12.720p.web.h264.mp4", "The Office Us_S03_E12_720p.mp4"),
+          ("Killing Eve - 2x05 - Nice Face [1080p].mkv", "Killing Eve_S02_E05_1080p.mkv"),
+          ("Killing Eve_S01_E01_1080p.mkv", "Killing Eve_S01_E01_1080p.mkv")]
+    tv_got = [tv_name({"name": a, "path": "/t/" + a}) for a, _ in tv]
+    checks["tv episode names"] = tv_got == [b for _, b in tv] and is_tv({"name": tv[0][0]}) and \
+        not is_tv({"name": "Dead.End.2003.1080p.WEBRip.x264-[YTS.AM].mp4"}) and \
+        not is_tv({"name": "Baby Cakes WDIBC_720p_30m.mp4"})
+    if not checks["tv episode names"]:
+        print("   tv got:", tv_got)
     checks["one button for movies and clips"] = names == ["Dead End_2003_1080.mp4",
                                                           "Baby Cakes Bounces On A Big Ball_720p_28m.mp4"] \
         and not is_movie({"name": "Coco Raynes 14506781_1080p_39m.mp4"}) \
