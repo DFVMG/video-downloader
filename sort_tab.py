@@ -595,6 +595,8 @@ def identify(ffmpeg: str, ffprobe: str, helper: str | None, path: str, sources: 
     c["length"] = length_bucket(c["duration"])
     c["spotlight"] = spotlight_meta(path)
     st_title = (c["spotlight"].get("title") or [""])[0]
+    if st_title.strip().lower() in (c["name"].lower(), os.path.splitext(c["name"])[0].lower()):
+        st_title = ""                     # Spotlight just repeats the file name
     if st_title and not c["tags"].get("title"):
         c["tags"]["title"] = st_title
     c["source"] = find_source(path, c["tags"], sources)
@@ -802,6 +804,9 @@ def _next_number(folder: str, name: str) -> int:
 
 def _deslug(t: str) -> str:
     """'jane-doe_pool.party-1080p-a8f3c9' -> 'jane doe pool party 1080p'"""
+    ext = os.path.splitext(t)[1].lower()
+    if ext in clips_tab.VIDEO_EXT or ext in clips_tab.AUDIO_EXT:
+        t = t[: -len(ext)]
     t = re.sub(r"(?i)\b(?:www\.)?[a-z0-9-]+\.(?:com|net|org|xxx|tv)\b", " ", t)      # site.com
     t = t.replace("_", " ")
     if " " not in t.strip() and re.search(r"[-.]", t):
@@ -2571,6 +2576,12 @@ def selftest(ffmpeg: str) -> int:
     named = sorted(os.listdir(os.path.join(t, "Named", "Jane Doe")))
     checks["naming"] = not nfail and named == ["Jane Doe_Clip A.mp4", "Jane Doe_Different.mp4"] \
         and os.path.basename(again[0][1]) == "Jane Doe_Clip A Small Copy.webm"
+    if not checks["naming"]:
+        print(f"   naming got: {named} / {os.path.basename(again[0][1]) if again else again} / failed: {nfail}")
+        for x in (ia, ic, ib):
+            print(f"   {x['name']}: scene={scene_name(x, 'Jane Doe')!r} date={date_made(x)!r} "
+                  f"title-tag={x.get('tags', {}).get('title')!r} spotlight={x.get('spotlight')} "
+                  f"source={ {k: v for k, v in (x.get('source') or {}).items() if v} }")
     plain = plan_naming([ia, ic], os.path.join(t, "Named"), "Jane Doe", scenes=False)
     checks["numbered names"] = [os.path.basename(d) for _, d in plain] == ["Jane Doe_01.mp4", "Jane Doe_02.mp4"]
     checks["scene + year"] = scene_name({"name": "x.mp4", "source": {"title": "Jane Doe in Pool Party - xHamster",
@@ -2595,6 +2606,8 @@ def selftest(ffmpeg: str) -> int:
     os.makedirs(os.path.join(kd, "720p"))
     shutil.copy(c, os.path.join(kd, "720p", "x.mp4"))
     checks["learns known performers"] = learn_known_performers([kd]) == ["Ann Lee"]
+    checks["file name isn't a title"] = scene_name({"name": "different.mp4", "tags": {"title": "different.mp4"}},
+                                                    "Jane Doe") == "Different"
     checks["reads performers from metadata"] = meta_performers({"tags": {
         "artist": "Jane Doe & Ann Lee", "comment": "Starring: Mia Rose | studio x"}}) == ["Jane Doe", "Ann Lee", "Mia Rose"]
     longer = dict(ib, width=ia["width"], height=ia["height"], duration=ia["duration"] + 5)
