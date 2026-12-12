@@ -986,12 +986,23 @@ def _words(t: str) -> list[str]:
     return re.findall(r"[A-Za-z][A-Za-z'.]*[A-Za-z]|[A-Za-z]", t)
 
 
+FOLDER_STOP = set("""video videos music movie movies film films clip clips cover covers book books folder
+folders untitled new old misc stuff files file collection collections favorite favorites favourites archive
+sorted unsorted done todo to sort keep best full fat guy guys gay dark photos photo pictures picture
+download downloads backup back up drive temp tmp other others random mixed various part parts season
+series episode episodes compilation compilations my the and of""".split())
+
+
 def folder_hint(c: dict) -> str:
-    """The clip's folder name, when it looks like a person's name the user filed it under."""
+    """The clip's folder name, when it looks like a person's name the user filed it under:
+    2-3 words of letters (e.g. 'cassie lenior'), none of them ordinary words like 'videos' or 'best'."""
     f = os.path.basename(os.path.dirname(c.get("path", "")))
-    if not f or len(f) < 3 or GENERIC_FOLDERS.match(f) or re.search(r"\d", f) or not 1 <= len(f.split()) <= 4:
+    words = f.split()
+    if not 2 <= len(words) <= 3 or GENERIC_FOLDERS.match(f) or re.search(r"[^A-Za-z.' -]", f):
         return ""
-    return " ".join(w[:1].upper() + w[1:] for w in f.split()) if f == f.lower() else f
+    if any(w.lower().strip(".'") in FOLDER_STOP or w.lower() in NAME_STOP for w in words):
+        return ""
+    return " ".join(w[:1].upper() + w[1:] for w in words) if f == f.lower() else f
 
 
 def suggest_names(clips: list[dict], limit: int = 60) -> list[tuple[str, int]]:
@@ -1217,11 +1228,14 @@ def details_name(c: dict) -> str:
 
 
 def plan_details_rename(clips: list[dict]) -> list[tuple[str, str]]:
-    """Rename each clip in its own folder to Title_Quality_Length. Never overwrites."""
+    """Rename each file in its own folder: movies Title_Year_Quality, clips
+    Performer - Title_Quality_Minutes. Never overwrites."""
     plan, taken = [], set()
     for c in clips:
+        if os.path.splitext(c["name"])[1].lower() in (".webp", ".gif", ".apng") and (c.get("duration") or 0) < 1:
+            continue                                    # a still picture, not a clip
         folder = os.path.dirname(c["path"])
-        new = details_name(c)
+        new = movie_name(c) if is_movie(c) else details_name(c)
         stem, ext = os.path.splitext(new)
         to, k = os.path.join(folder, new), 2
         while (to in taken or os.path.exists(to)) and os.path.abspath(to) != os.path.abspath(c["path"]):
@@ -1292,6 +1306,21 @@ def movie_name(c: dict) -> str:
         q = {"4K": "2160", "2K": "1440", "8K": "4320"}.get(quality_label(c.get("width", 0), c.get("height", 0)),
                                                            quality_label(c.get("width", 0), c.get("height", 0)).rstrip("p"))
     return "_".join(x for x in (title, year, q) if x) + ext
+
+
+def is_movie(c: dict) -> bool:
+    """A movie's file name has a release year plus release info (1080p, BluRay, x264, [YTS] ...),
+    or is already one of our Title_Year_Quality names. Everything else is treated as a clip."""
+    name = c.get("name", "")
+    stem = decode_name(os.path.splitext(name)[0])
+    if re.fullmatch(r"(.+?)_((?:19|20)\d{2})_(\d{3,4})(?: \(\d+\))?", stem):
+        return True
+    p = parse_movie_name(name)
+    if not p["year"]:
+        return False
+    toks = re.split(r"[\s._\[\]()-]+", stem)
+    junk = sum(1 for t in toks if t and MOVIE_JUNK.match(t) and not re.fullmatch(r"\d{3,4}", t))
+    return junk >= 1 or bool(re.search(r"(?i)\b(?:19|20)\d{2}\b.*\b\d{3,4}p\b", stem))
 
 
 def plan_movie_rename(clips: list[dict]) -> list[tuple[str, str]]:
@@ -2442,9 +2471,9 @@ class SortTab:
             return
         self._confirm_plan(f"Rename {len(plan)} clip{'s' if len(plan) != 1 else ''} from their details", plan,
                            None, "the same folders",
-                           note="Title (from the site or the file) - with the performer in front when the title "
-                                "doesn't name them (from the metadata, else the folder's name) - then quality "
-                                "(720p, 1080p, 2K, 4K) and length in minutes.  They stay in the same folder.",
+                           note="Movies: Title_Year_Quality (release info like BluRay, x264, [YTS] dropped).  "
+                                "Clips: Performer - Title_Quality_Minutes (performer from the metadata, else the "
+                                "folder's name).  They stay in the same folder.",
                            ok_text="Rename")
 
     def _names_from_titles(self):
@@ -2962,6 +2991,19 @@ def selftest(ffmpeg: str) -> int:
     checks["movie names"] = got == [b for _, b in mv]
     if not checks["movie names"]:
         print("   movie names got:", got)
+    mixed = [{"name": "Dead.End.2003.1080p.WEBRip.x264-[YTS.AM].mp4", "path": "/m/Dead.End.2003.1080p.WEBRip.x264-[YTS.AM].mp4"},
+             dict(dc, path="/x/baby cakes/" + dc["name"])]
+    names = [os.path.basename(b) for _, b in plan_details_rename(mixed)]
+    checks["folder names that aren't people"] = not folder_hint({"path": "/a/Music Videos/x.mp4"}) and \
+        not folder_hint({"path": "/a/Book Covers/x.mp4"}) and not folder_hint({"path": "/a/fat guy/x.mp4"}) and \
+        not folder_hint({"path": "/a/Full Film/x.mp4"}) and folder_hint({"path": "/a/cassie lenior/x.mp4"}) == \
+        "Cassie Lenior" and not folder_hint({"path": "/a/untitled folder/x.mp4"})
+    checks["one button for movies and clips"] = names == ["Dead End_2003_1080.mp4",
+                                                          "Baby Cakes Bounces On A Big Ball_720p_28m.mp4"] \
+        and not is_movie({"name": "Coco Raynes 14506781_1080p_39m.mp4"}) \
+        and not is_movie({"name": "Jane Doe_Pool Party_2019-03-12.mp4"})
+    if not checks["one button for movies and clips"]:
+        print("   mixed got:", names)
     checks["file name isn't a title"] = scene_name({"name": "different.mp4", "tags": {"title": "different.mp4"}},
                                                     "Jane Doe") == "Different"
     checks["reads performers from metadata"] = meta_performers({"tags": {
