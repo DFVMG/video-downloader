@@ -9,6 +9,7 @@ Command-line modes used by the build:
     --uitest                 open the window with every plugin and use the Sort tab
     --update-now             end-to-end test of the in-app updater
     --uitest-each            open each plugin ALONE in its own window and exercise it
+    --test-downloader        the Videos plugin alone, downloading from a practice website
     --only NAME[,NAME]       run just those plugins (used by the Plugins menu's
                              "Open by itself"; keeps its own separate settings)
 """
@@ -254,6 +255,10 @@ def main():
         from media_kit.sorter import sort_tab
         rc |= 1 if sort_tab.selftest(ff) else 0
         sys.exit(rc if support else 1)
+    if "--test-downloader" in sys.argv:     # the Videos plugin alone, against a practice website
+        from media_kit.downloader import e2e_test
+        rc = e2e_test.run(APP_TITLE)
+        os._exit(rc)
     if "--uitest-one" in sys.argv:          # one plugin alone (started by --uitest-each)
         uitest_one(sys.argv[sys.argv.index("--uitest-one") + 1])
     if "--uitest-each" in sys.argv:         # used by the build: every plugin on its own

@@ -194,6 +194,12 @@ jobs:
         run: |
           "dist/#1 Video App.app/Contents/MacOS/#1 Video App" --uitest-each
 
+      - name: Downloader test (Videos plugin alone, practice website)
+        continue-on-error: true          # reports problems without blocking the release
+        timeout-minutes: 20
+        run: |
+          "dist/#1 Video App.app/Contents/MacOS/#1 Video App" --test-downloader
+
       - name: Smoke test (app opens and stays open)
         run: |
           "dist/#1 Video App.app/Contents/MacOS/#1 Video App" &

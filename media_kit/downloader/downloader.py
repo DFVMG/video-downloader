@@ -1084,6 +1084,7 @@ class DownloaderApp:
             if it["state"] == "active":
                 it["cancel"] = True             # the old attempt stops at its next step
                 it["state"] = "removed"
+                it["replaced"] = True           # its pieces belong to the new attempt now
             else:
                 self.qitems.pop(old, None)
             self._qseq += 1
@@ -1148,9 +1149,13 @@ class DownloaderApp:
         host = (u.hostname or "").lower()
         site = next((v for k, v in cls.CDN_SITES.items() if host == k or host.endswith("." + k)), None)
         if not site:
-            parts = host.split(".")
-            base = ".".join(parts[-3:]) if len(parts) > 2 and len(parts[-2]) <= 3 else ".".join(parts[-2:])
-            site = f"https://{base}/"
+            scheme = u.scheme if u.scheme in ("http", "https") else "https"
+            if re.fullmatch(r"[\d.]+|\[?[0-9a-f:]+\]?", host) or "." not in host:
+                base = u.netloc.split("@")[-1]          # IP address or local name: keep it (and its port)
+            else:
+                parts = host.split(".")
+                base = ".".join(parts[-3:]) if len(parts) > 2 and len(parts[-2]) <= 3 else ".".join(parts[-2:])
+            site = f"{scheme}://{base}/"
         return {"Referer": site, "Origin": site.rstrip("/")}
 
     SEGMENT_RE = re.compile(r"(/init[-_][^/]*\.(mp4|m4s)$|\.m4s$|/seg[-_]\d+[^/]*$|/chunk[-_]?\d+[^/]*$)", re.I)
@@ -2067,6 +2072,8 @@ class DownloaderApp:
                     else:
                         self._set_bar(iid, last, "idle")
             elif it:
+                if not it.get("replaced"):      # removed while running: tidy its pieces
+                    self._clean_item(iid, it)
                 self.qitems.pop(iid, None)
             self._q_update_count()
             if not self._active_ids():
