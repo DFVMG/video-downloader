@@ -195,7 +195,7 @@ def probe(ffprobe: str, path: str) -> dict:
     try:
         out = subprocess.run(
             [ffprobe, "-v", "error", "-show_entries",
-             "stream=codec_type,codec_name,height,avg_frame_rate,channels,disposition:format=duration",
+             "stream=codec_type,codec_name,width,height,avg_frame_rate,channels,field_order,disposition:format=duration",
              "-of", "json", path], capture_output=True, text=True, timeout=60).stdout
         data = json.loads(out or "{}")
     except Exception:  # noqa: BLE001
@@ -207,6 +207,8 @@ def probe(ffprobe: str, path: str) -> dict:
             info["has_video"] = True
             info["vcodec"] = s.get("codec_name")
             info["height"] = int(s.get("height") or 0)
+            info["width"] = int(s.get("width") or 0)
+            info["interlaced"] = (s.get("field_order") or "progressive") not in ("progressive", "unknown")
             num, _, den = (s.get("avg_frame_rate") or "0/1").partition("/")
             try:
                 info["fps"] = float(num) / float(den or 1)
@@ -334,17 +336,17 @@ def build_command(ffmpeg: str, src: str, dst: str, container: str, vcodec: str, 
         scale = f"fps={f},scale=-2:'min({hh},ih)':flags=lanczos"
         if container == "gif":
             cmd += ["-filter_complex",
-                    f"[0:v:0]{scale},split[a][b];[a]palettegen=stats_mode=diff[p];"
+                    f"[0:V:0]{scale},split[a][b];[a]palettegen=stats_mode=diff[p];"
                     f"[b][p]paletteuse=dither={'sierra2_4a' if q < 2 else 'bayer:bayer_scale=3'}",
                     "-loop", "0"]
         elif container == "webp":
             enc = pick_encoder("webp", VIDEO_CODECS, encoders, False)
             if not enc:
                 raise ValueError("This app's ffmpeg can't make WebP.")
-            cmd += ["-map", "0:v:0", "-vf", scale, "-c:v", enc, "-loop", "0",
+            cmd += ["-map", "0:V:0", "-vf", scale, "-c:v", enc, "-loop", "0",
                     "-quality", str((90, 80, 70, 55)[q])]
         else:
-            cmd += ["-map", "0:v:0", "-vf", scale, "-c:v", "apng", "-plays", "0"]
+            cmd += ["-map", "0:V:0", "-vf", scale, "-c:v", "apng", "-plays", "0"]
         cmd += ["-an", dst]
         return cmd
 
@@ -356,7 +358,7 @@ def build_command(ffmpeg: str, src: str, dst: str, container: str, vcodec: str, 
     else:
         if not src_info.get("has_video"):
             raise ValueError("That file has no video. Pick an audio-only format instead.")
-        cmd += ["-map", "0:v:0"]
+        cmd += ["-map", "0:V:0"]          # capital V: the real video, never a cover picture
         if acodec != "none" and src_info.get("has_audio"):
             cmd += ["-map", "0:a?"]
         if keep_subs and container == "mkv":
@@ -375,9 +377,13 @@ def build_command(ffmpeg: str, src: str, dst: str, container: str, vcodec: str, 
             if not enc:
                 raise ValueError(f"This app's ffmpeg doesn't include {VIDEO_CODECS[vcodec][0]}.")
             filters = []
-            src_h = src_info.get("height") or 0
+            src_h = min(src_info.get("width") or 10**6, src_info.get("height") or 0) or 0   # short side
+            if src_info.get("interlaced"):
+                filters.append("bwdif=mode=send_frame:parity=auto:deint=interlaced")   # 3. old TV/DVD video
             if height:
-                filters.append(f"scale=-2:'min({height},ih)'")
+                # the size applies to the short side, so a portrait phone video at 720p
+                # comes out 720 wide (not 720 tall); never enlarges
+                filters.append(f"scale='if(gt(ih,iw),min({height},iw),-2)':'if(gt(ih,iw),-2,min({height},ih))'")
             out_fps = fps
             if vcodec in ("mpeg1", "mpeg2") and not out_fps:
                 sf = round(src_info.get("fps") or 25)

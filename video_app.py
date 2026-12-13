@@ -10,6 +10,7 @@ Command-line modes used by the build:
     --update-now             end-to-end test of the in-app updater
     --uitest-each            open each plugin ALONE in its own window and exercise it
     --test-downloader        the Videos plugin alone, downloading from a practice website
+    --test-converter         the Convert plugin alone, converting practice files
     --only NAME[,NAME]       run just those plugins (used by the Plugins menu's
                              "Open by itself"; keeps its own separate settings)
 """
@@ -247,8 +248,14 @@ def main():
             encs = ct.available_encoders(ff)
             new_cmd = ct.build_command(ff, big, os.path.join(t, "fast.mp4"), "mp4", "h264", "aac", 2, 0, 0,
                                        True, encs, binfo)
-            old_cmd = [a for a in new_cmd if a not in ("-hwaccel", "videotoolbox", "-prio_speed")]
-            old_cmd = [a for i, a in enumerate(old_cmd) if not (a == "1" and i and old_cmd[i - 1] == "-prio_speed")]
+            old_cmd, skip = [], 0
+            for a in new_cmd:                      # the same command without the two speed-ups
+                if skip:
+                    skip -= 1
+                elif a in ("-hwaccel", "-prio_speed"):
+                    skip = 1
+                else:
+                    old_cmd.append(a)
             old_cmd[old_cmd.index(os.path.join(t, "fast.mp4"))] = os.path.join(t, "old.mp4")
             sw_cmd = ct.build_command(ff, big, os.path.join(t, "sw.mp4"), "mp4", "h264", "aac", 2, 0, 0,
                                       False, encs, binfo)
@@ -288,6 +295,9 @@ def main():
         from media_kit.sorter import sort_tab
         rc |= 1 if sort_tab.selftest(ff) else 0
         sys.exit(rc if support else 1)
+    if "--test-converter" in sys.argv:      # the Convert plugin alone, with practice files
+        from media_kit.converter import e2e_test as conv_test
+        os._exit(conv_test.run(APP_TITLE))
     if "--test-downloader" in sys.argv:     # the Videos plugin alone, against a practice website
         from media_kit.downloader import e2e_test
         rc = e2e_test.run(APP_TITLE)
