@@ -70,16 +70,105 @@ def _ff_text(ffmpeg: str, *args) -> str:
     return _CAPS[key]
 
 
+def can_hw_decode(ffmpeg: str | None) -> bool:
+    return bool(ffmpeg and sys.platform == "darwin" and "videotoolbox" in _ff_text(ffmpeg, "-hwaccels"))
+
+
+def can_prio_speed(ffmpeg: str | None, encoder: str = "h264_videotoolbox") -> bool:
+    return bool(ffmpeg and "videotoolbox" in encoder
+                and "prio_speed" in _ff_text(ffmpeg, "-h", f"encoder={encoder}"))
+
+
+# Whether the two speed-ups actually help depends on the Mac, so the app measures it
+# once on this Mac (tune_in_background) and uses only what was faster here.
+_TUNE = {"hw_decode": False, "prio_speed": False, "tuned": False}
+
+
 def hw_decode_args(ffmpeg: str | None) -> list[str]:
-    """Read (decode) the original video on the Mac's graphics chip when it can.
-    ffmpeg quietly falls back to the processor for formats the chip can't decode."""
-    if ffmpeg and sys.platform == "darwin" and "videotoolbox" in _ff_text(ffmpeg, "-hwaccels"):
+    """Read (decode) the original video on the graphics chip - only if that measured
+    faster on this Mac. ffmpeg falls back to the processor for formats the chip can't decode."""
+    if _TUNE["hw_decode"] and can_hw_decode(ffmpeg):
         return ["-hwaccel", "videotoolbox"]
     return []
 
 
 def vt_speed_args(ffmpeg: str | None, encoder: str) -> list[str]:
-    """Ask Apple's hardware encoder to favour speed (newer ffmpeg builds only)."""
-    if ffmpeg and "videotoolbox" in encoder and "prio_speed" in _ff_text(ffmpeg, "-h", f"encoder={encoder}"):
+    """Ask Apple's hardware encoder to favour speed - only if that measured faster here."""
+    if _TUNE["prio_speed"] and can_prio_speed(ffmpeg, encoder):
         return ["-prio_speed", "1"]
     return []
+
+
+def benchmark(ffmpeg: str, seconds: int = 3, rounds: int = 2) -> dict:
+    """Time the same 1080p VP9 -> H.264 conversion with and without each speed-up.
+    Returns {variant: best seconds} (variant: 'plain', 'decode', 'speed', 'both')."""
+    import subprocess
+    import tempfile
+    import time as _t
+    d = tempfile.mkdtemp(prefix="speed-")
+    src = os.path.join(d, "sample.webm")
+    try:
+        subprocess.run([ffmpeg, "-y", "-loglevel", "error", "-f", "lavfi", "-i",
+                        "testsrc2=size=1920x1080:rate=30", "-t", str(seconds), "-c:v", "libvpx-vp9",
+                        "-deadline", "realtime", "-cpu-used", "8", "-b:v", "4M", src],
+                       check=True, timeout=120)
+        variants = {"plain": ([], []), "decode": (["-hwaccel", "videotoolbox"], []),
+                    "speed": ([], ["-prio_speed", "1"]),
+                    "both": (["-hwaccel", "videotoolbox"], ["-prio_speed", "1"])}
+        if not can_hw_decode(ffmpeg):
+            variants = {k: v for k, v in variants.items() if not v[0]}
+        if not can_prio_speed(ffmpeg):
+            variants = {k: v for k, v in variants.items() if not v[1]}
+        best: dict = {}
+        for _ in range(rounds):
+            for name, (dec, spd) in variants.items():
+                out = os.path.join(d, f"{name}.mp4")
+                t0 = _t.time()
+                r = subprocess.run([ffmpeg, "-y", "-loglevel", "error", *dec, "-i", src, "-c:v",
+                                    "h264_videotoolbox", "-b:v", "8000k", *spd, "-pix_fmt", "yuv420p", out],
+                                   capture_output=True, timeout=180)
+                took = _t.time() - t0
+                if r.returncode == 0 and os.path.getsize(out) > 0:
+                    best[name] = min(best.get(name, 1e9), took)
+        return best
+    finally:
+        import shutil as _sh
+        _sh.rmtree(d, ignore_errors=True)
+
+
+def apply_tuning(choice: dict | None):
+    if choice:
+        _TUNE.update(hw_decode=bool(choice.get("hw_decode")), prio_speed=bool(choice.get("prio_speed")),
+                     tuned=True)
+
+
+def tune_in_background(ffmpeg: str | None, load_setting, save_setting, delay: float = 20):
+    """Use this Mac's measured choice; if it hasn't been measured (or ffmpeg changed),
+    measure once in the background, quietly, a little after the app opens."""
+    import threading
+    import time as _t
+    if not ffmpeg or sys.platform != "darwin":
+        return
+    version = (_ff_text(ffmpeg, "-version").splitlines() or [""])[0]
+    saved = load_setting("convert_tuning", None)
+    if saved and saved.get("ffmpeg") == version:
+        apply_tuning(saved)
+        return
+
+    def work():
+        _t.sleep(delay)
+        try:
+            times = benchmark(ffmpeg)
+        except Exception:  # noqa: BLE001 - keep the proven default
+            return
+        if "plain" not in times:
+            return
+        fastest = min(times, key=times.get)
+        # only switch when it's clearly (10%+) faster than the plain way
+        if times[fastest] > times["plain"] * 0.9:
+            fastest = "plain"
+        choice = {"hw_decode": fastest in ("decode", "both"), "prio_speed": fastest in ("speed", "both"),
+                  "ffmpeg": version, "times": {k: round(v, 2) for k, v in times.items()}}
+        apply_tuning(choice)
+        save_setting("convert_tuning", choice)
+    threading.Thread(target=work, daemon=True).start()

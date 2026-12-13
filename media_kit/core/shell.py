@@ -106,6 +106,9 @@ class AppShell:
         self.ctx = PluginContext(root, self.notebook, app_title, plugin_names)
         for name in plugin_names:
             self._load(name)
+        if any(n in plugin_names for n in ("converter", "downloader", "upscaler")):
+            from media_kit.core.tools import tune_in_background
+            tune_in_background(self.ctx.ffmpeg, load_setting, save_setting)
         try:
             self.notebook.select(int(load_setting("last_tab", 0) or 0))
         except (tk.TclError, ValueError):

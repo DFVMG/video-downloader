@@ -200,6 +200,12 @@ jobs:
         run: |
           "dist/#1 Video App.app/Contents/MacOS/#1 Video App" --test-downloader
 
+      - name: Converter speed breakdown (informational)
+        continue-on-error: true
+        timeout-minutes: 10
+        run: |
+          "dist/#1 Video App.app/Contents/MacOS/#1 Video App" --bench-convert
+
       - name: Converter test (Convert plugin alone, practice files)
         continue-on-error: true          # reports problems without blocking the release
         timeout-minutes: 20

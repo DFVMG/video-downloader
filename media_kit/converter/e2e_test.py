@@ -164,9 +164,23 @@ def run(app_title: str) -> int:
         out = rows[0][1]
         v, dur, _ = video(out) if out else ({}, 0, [])
         ok = out and v.get("height") == 1080 and abs(dur - 3) < 0.3
-        return ok, (f"{rows[0][0]}; {v.get('codec_name')} {v.get('height')}p {dur:.1f} s in {secs:.1f} s "
-                    f"(graphics-chip decode available: {bool(tools.hw_decode_args(ff))})")
-    check("VP9 1080p WebM -> MP4 (graphics-chip decode)", t_vp9)
+        return ok, f"{rows[0][0]}; {v.get('codec_name')} {v.get('height')}p {dur:.1f} s in {secs:.1f} s"
+    check("VP9 1080p WebM -> MP4", t_vp9)
+
+    def t_speedups():
+        saved = dict(tools._TUNE)
+        tools.apply_tuning({"hw_decode": True, "prio_speed": True})   # as if they measured faster
+        try:
+            target("mp4", "h264", "aac", q="Balanced")
+            rows, secs = convert([vp9])
+        finally:
+            tools._TUNE.update(saved)
+        out = rows[0][1]
+        v, dur, _ = video(out) if out else ({}, 0, [])
+        ok = out and v.get("height") == 1080 and abs(dur - 3) < 0.3
+        return ok, (f"{rows[0][0]}; {dur:.1f} s in {secs:.1f} s (decode on graphics chip possible here: "
+                    f"{tools.can_hw_decode(ff)}, speed-first possible: {tools.can_prio_speed(ff)})")
+    check("with both speed-ups switched on, the file is still right", t_speedups)
 
     def t_hevc10():
         target("mp4", "h264", "aac")
