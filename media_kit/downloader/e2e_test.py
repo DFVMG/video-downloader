@@ -199,15 +199,26 @@ def run(app_title: str) -> int:
     out = tempfile.mkdtemp(prefix="dl-out-")
     dl.folder_var.set(out)
     final: dict[str, str] = {}             # url -> last state seen
+    kinds: dict[str, str] = {}             # url -> 'clip' / 'stream'
+    colors: dict[str, str] = {}            # url -> bar colour used while downloading
     seen_active_max = [0]
+    pieces_in_folder = set()               # anything but a finished file seen in the download folder
 
     def pump(secs=0.2):
         end = time.time() + secs
         while time.time() < end:
             root.update()
             for it in list(dl.qitems.values()):
+                if it.get("replaced"):
+                    continue
                 final[it["url"]] = it["state"]
+                if it.get("kind"):
+                    kinds[it["url"]] = it["kind"]
+                bar = it.get("bar", (0, ""))[1]
+                if it["state"] == "active" and bar in ("clip", "stream"):
+                    colors[it["url"]] = bar
             seen_active_max[0] = max(seen_active_max[0], len(dl._active_ids()))
+            pieces_in_folder.update(leftovers())
             time.sleep(0.03)
 
     def add(url, container="mp4"):
@@ -232,7 +243,10 @@ def run(app_title: str) -> int:
         return [f for f in files if ext is None or f.lower().endswith(ext)]
 
     def leftovers():
-        return [f for f in os.listdir(out) if re.search(r"\.part($|-Frag)|\.ytdl$|\.temp\.", f)]
+        return [f for f in os.listdir(out) if re.search(r"\.part($|-Frag)|\.ytdl$|\.temp\.|\.f\d+\.", f)]
+
+    def work_left(url):
+        return os.path.isdir(dlmod.work_dir_for(url))
 
     def duration(name):
         probe = os.path.join(os.path.dirname(dl.ffmpeg_path or ""), "ffprobe")
@@ -264,10 +278,14 @@ def run(app_title: str) -> int:
         add(u)
         if not wait([u]):
             return False, f"still {final.get(u)} after 2 minutes"
+        pump(1.0)
         files = media_files(".mp4")
-        ok = final[u] == "done" and len(files) == 1 and duration(files[0]) > 2.5 and not leftovers()
-        return ok, f"{final[u]}; saved {files}; {duration(files[0]) if files else 0:.1f} s; leftovers {leftovers()}"
-    check("plain video link (MP4)", t_mp4)
+        same = files and os.path.getsize(os.path.join(out, files[0])) == os.path.getsize(os.path.join(site.dir, "clip.mp4"))
+        ok = (final[u] == "done" and len(files) == 1 and same and kinds.get(u) == "clip"
+              and colors.get(u) == "clip" and not leftovers() and not work_left(u))
+        return ok, (f"{final[u]}; {kinds.get(u)} ({colors.get(u)} bar); saved {files}; byte-for-byte "
+                    f"the original: {bool(same)}; working folder left: {work_left(u)}")
+    check("plain clip: green, kept exactly as is", t_mp4)
     clean_out()
 
     # 2. same kind of link, MKV chosen
@@ -277,23 +295,40 @@ def run(app_title: str) -> int:
         if not wait([u]):
             return False, f"still {final.get(u)}"
         files = media_files()
-        ok = final[u] == "done" and any(f.endswith(".mkv") for f in files) and not leftovers()
-        return ok, f"{final[u]}; saved {files}"
-    check("MKV chosen", t_mkv)
+        ok = final[u] == "done" and files and all(f.endswith(".mp4") for f in files) and kinds.get(u) == "clip"
+        return ok, f"{final[u]}; {kinds.get(u)}; saved {files} (MKV setting doesn't touch a clip)"
+    check("MKV chosen: a clip is still kept as is", t_mkv)
     clean_out()
 
     # 3. a stream that refuses downloads without a Referer
     def t_hls():
         u = site.base + "/hls/index.m3u8"
+        pieces_in_folder.clear()
         add(u)
         if not wait([u], 150):
             return False, f"still {final.get(u)}"
+        pump(1.0)
         files = media_files()
         refs = {r for p, r in site.hits if p.startswith("/hls/")}
-        ok = final[u] == "done" and files and duration(files[0]) > 5 and not leftovers()
-        return ok, (f"{final[u]}; saved {files}; {duration(files[0]) if files else 0:.1f} s; "
-                    f"Referer sent: {sorted(refs)}; leftovers {leftovers()}")
-    check("stream link that needs a Referer (.m3u8)", t_hls)
+        ok = (final[u] == "done" and files and duration(files[0]) > 5 and kinds.get(u) == "stream"
+              and colors.get(u) == "stream" and not pieces_in_folder and not work_left(u))
+        return ok, (f"{final[u]}; {kinds.get(u)} ({colors.get(u)} bar); saved {files}; "
+                    f"{duration(files[0]) if files else 0:.1f} s; Referer sent: {sorted(refs)}; pieces "
+                    f"seen in the download folder: {sorted(pieces_in_folder) or 'none'}; working folder "
+                    f"left: {work_left(u)}")
+    check("stream: orange, stitched out of sight (.m3u8 needing a Referer)", t_hls)
+    clean_out()
+
+    # 3b. a stream with MKV chosen -> .mkv
+    def t_hls_mkv():
+        u = site.base + "/hls/index.m3u8?as=mkv"
+        add(u, "mkv")
+        if not wait([u], 150):
+            return False, f"still {final.get(u)}"
+        files = media_files()
+        ok = final[u] == "done" and any(f.endswith(".mkv") for f in files) and kinds.get(u) == "stream"
+        return ok, f"{final[u]}; {kinds.get(u)}; saved {files}"
+    check("stream with MKV chosen becomes .mkv", t_hls_mkv)
     clean_out()
 
     # 4. a page with a video embedded in it (only plays from its own page)
@@ -341,16 +376,18 @@ def run(app_title: str) -> int:
         u = site.base + "/slow/removed.mp4"
         add(u)
         iid = next(i for i, it in dl.qitems.items() if it["url"] == u)
+        work = dlmod.work_dir_for(u)
         end = time.time() + 60
-        while time.time() < end and not glob.glob(os.path.join(out, "*.part")):
+        while time.time() < end and not glob.glob(os.path.join(work, "*.part")):
             pump(0.2)
-        had_part = bool(glob.glob(os.path.join(out, "*.part")))
+        had_part = bool(glob.glob(os.path.join(work, "*.part")))
         pump(1.0)
         dl.qtree.selection_set((iid,))
         dl._q_remove()
         pump(8.0)                       # the download notices, stops, cleans up
-        ok = had_part and not leftovers() and not media_files(".mp4")
-        return ok, f"was downloading: {had_part}; left behind: {leftovers() + media_files()}"
+        ok = had_part and not leftovers() and not media_files() and not work_left(u)
+        return ok, (f"was downloading (in the working folder): {had_part}; left in download folder: "
+                    f"{leftovers() + media_files() or 'nothing'}; working folder left: {work_left(u)}")
     check("removing a running download cleans up", t_remove)
     clean_out()
 
@@ -379,6 +416,7 @@ def run(app_title: str) -> int:
                 break
             if not new and final.get(u) == "done":
                 break
+        pump(1.0)
         files = media_files(".mp4")
         size_ok = files and os.path.getsize(os.path.join(out, files[0])) > 1_500_000
         ok = bool(files) and size_ok and duration(files[0]) > 7

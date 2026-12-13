@@ -380,13 +380,49 @@ def convert_to_mp4(ffmpeg: str, path: str, on_progress=None, is_cancelled=None) 
     raise RuntimeError(f"Couldn't convert to MP4: {last_err.strip() or 'ffmpeg failed'}")
 
 
+WORK_ROOT = None
+
+
+def work_root() -> str:
+    """Hidden folder where streams are downloaded in pieces and stitched together, so the
+    download folder only ever gets the finished video."""
+    from media_kit.core import paths
+    return os.path.expanduser(f"~/Library/Caches/{paths.APP_NAME}/working")
+
+
+def work_dir_for(url: str) -> str:
+    """One working folder per link (the same link reuses it, so Refresh can continue)."""
+    import hashlib
+    return os.path.join(work_root(), hashlib.sha1(url.encode("utf-8", "replace")).hexdigest()[:16])
+
+
+def purge_old_work(days: float = 3):
+    """Remove working folders nobody has touched for a few days (e.g. after a crash)."""
+    root = work_root()
+    try:
+        names = os.listdir(root)
+    except OSError:
+        return
+    cutoff = time.time() - days * 86400
+    for n in names:
+        p = os.path.join(root, n)
+        try:
+            if os.path.getmtime(p) < cutoff:
+                shutil.rmtree(p, ignore_errors=True)
+        except OSError:
+            pass
+
+
 def make_mp4_postprocessor(app):
-    """A yt-dlp post-processor that runs convert_to_mp4 on each finished video."""
+    """A yt-dlp post-processor that runs convert_to_mp4 on each finished video
+    (streams only - a plain clip is kept exactly as downloaded)."""
     class AlwaysMP4(yt_dlp.postprocessor.PostProcessor):
         def run(self, info):
             path = info.get("filepath")
             if not path or not os.path.exists(path):
                 return [], info
+            if (app._my_item() or {}).get("kind") == "clip":
+                return [], info                   # a clip is kept as is
 
             def progress(pct, encoding):
                 verb = "Converting to MP4" if encoding else "Packaging as MP4"
@@ -399,6 +435,26 @@ def make_mp4_postprocessor(app):
                 return [path], info               # yt-dlp deletes the original
             return [], info
     return AlwaysMP4(None)
+
+
+def make_mkv_postprocessor(app):
+    """Repackage a stitched stream as MKV (lossless). A plain clip is kept as is."""
+    class StreamToMKV(yt_dlp.postprocessor.PostProcessor):
+        def run(self, info):
+            path = info.get("filepath")
+            if (not path or not os.path.exists(path) or path.lower().endswith(".mkv")
+                    or (app._my_item() or {}).get("kind") == "clip"):
+                return [], info
+            import subprocess
+            out = os.path.splitext(path)[0] + ".mkv"
+            app.msg_queue.put(("progress", 99.0, "Packaging as MKV… 99.0%", ""))
+            r = subprocess.run([app.ffmpeg_path, "-y", "-loglevel", "error", "-i", path, "-map", "0",
+                                "-c", "copy", out], capture_output=True, text=True)
+            if r.returncode != 0 or not os.path.exists(out):
+                return [], info                   # keep the original if MKV packaging fails
+            info["filepath"], info["ext"] = out, "mkv"
+            return [path], info
+    return StreamToMKV(None)
 
 
 class DownloaderApp:
@@ -423,6 +479,7 @@ class DownloaderApp:
         self.root.after(100, self._poll_queue)
         self.root.after(5000, self._q_watch)
         self.root.after(8000, lambda: self._sweep_leftovers(auto=True))
+        threading.Thread(target=purge_old_work, daemon=True).start()
 
         if yt_dlp is None:
             self._log('yt-dlp is not installed. Run:  pip install -U "yt-dlp[default]"')
@@ -478,6 +535,7 @@ class DownloaderApp:
             it["title_sent"] = value
 
     BAR_COLORS = {"downloading": (10, 132, 255), "converting": (255, 149, 0),
+                  "clip": (48, 176, 80), "stream": (255, 149, 0),     # one file / stitched pieces
                   "done": (48, 176, 80), "failed": (230, 60, 60), "idle": (160, 160, 165)}
 
     def _bar_image(self, pct: float, kind: str):
@@ -689,7 +747,16 @@ class DownloaderApp:
         ydl = yt_dlp.YoutubeDL(opts)
         if opts.get("_want_mp4"):
             ydl.add_post_processor(make_mp4_postprocessor(self), when="post_process")
+        if opts.get("_want_mkv"):
+            ydl.add_post_processor(make_mkv_postprocessor(self), when="post_process")
         return ydl
+
+    @staticmethod
+    def _home(opts: dict) -> str:
+        """The download folder a download's finished file goes to."""
+        return ((opts.get("paths") or {}).get("home")
+                or os.path.dirname(opts.get("outtmpl", "") if os.path.isabs(opts.get("outtmpl", "")) else "")
+                or "")
 
     def _clear_url(self):
         self.url_var.set("")
@@ -770,7 +837,8 @@ class DownloaderApp:
 
         opts = {
             **self._base_opts(),
-            "outtmpl": os.path.join(folder, "%(title).150B.%(ext)s"),
+            "outtmpl": "%(title).150B.%(ext)s",
+            "paths": {"home": folder},             # 'temp' (working folder) is added per link
             "noplaylist": not self.playlist_var.get(),
             "progress_hooks": [self._hook],
             "postprocessor_hooks": [self._pp_hook],
@@ -809,8 +877,7 @@ class DownloaderApp:
             if self.has_ffmpeg:
                 if container == "mkv":
                     opts["merge_output_format"] = "mkv"
-                    opts["postprocessors"] = [{"key": "FFmpegVideoRemuxer",
-                                               "preferedformat": "mkv"}]
+                    opts["_want_mkv"] = True     # streams become MKV; clips stay as they are
                 else:
                     opts["merge_output_format"] = "mp4/mkv"
                     opts["_want_mp4"] = True     # convert anything that isn't Apple-friendly
@@ -844,7 +911,9 @@ class DownloaderApp:
         self._qseq += 1
         iid = f"q{self._qseq}"
         mode = "MP3" if self.mode_var.get() == "audio" else self.container_var.get().upper()
-        self.qitems[iid] = {"url": url, "opts": self._build_options(), "state": "waiting",
+        opts = self._build_options()
+        opts["paths"] = {**opts.get("paths", {}), "temp": work_dir_for(url)}   # pieces go here
+        self.qitems[iid] = {"url": url, "opts": opts, "state": "waiting",
                             "label": url, "mode": mode}
         self.qtree.insert("", "end", iid=iid, values=(url, f"Waiting  ({mode})"))
         self._set_bar(iid, 0, "idle", "  waiting")
@@ -945,6 +1014,18 @@ class DownloaderApp:
                 self.qitems.pop(iid, None)
                 self.qtree.delete(iid)
         self._q_update_count()
+
+    def _drop_work(self, iid: str, it: dict):
+        """Delete a finished/failed/removed download's working folder - unless a restarted
+        copy of the same link is still using it."""
+        work = (it.get("opts", {}).get("paths") or {}).get("temp")
+        if not work or not work.startswith(work_root()):
+            return
+        for other_id, other in self.qitems.items():
+            if other is not it and other.get("state") in ("waiting", "active") \
+                    and (other.get("opts", {}).get("paths") or {}).get("temp") == work:
+                return
+        threading.Thread(target=lambda: shutil.rmtree(work, ignore_errors=True), daemon=True).start()
 
     # ---------- Leftover pieces of unfinished downloads ----------
     def _busy_files(self) -> set[str]:
@@ -1276,9 +1357,10 @@ class DownloaderApp:
                             f"This link expired at {expired}. Copy a fresh one from the browser "
                             "(DevTools > Network > filter m3u8) and paste it in right away - "
                             "or paste the video's page link instead.")
-                    folder = os.path.dirname(opts.get("outtmpl", "")) or self.folder_var.get()
+                    folder = self._home(opts) or self.folder_var.get()
                     base = self._stream_file_base(url, folder)
-                    opts["outtmpl"] = os.path.join(folder, base + ".%(ext)s")
+                    opts["outtmpl"] = base + ".%(ext)s"
+                    opts["paths"] = {**opts.get("paths", {}), "home": folder}
                     self.msg_queue.put(("title", base))
                     self.msg_queue.put(("log", f"   Saving as: {base}.mp4"))
 
@@ -1779,7 +1861,8 @@ class DownloaderApp:
             self.msg_queue.put(("log", f"   Trying stream: {stream[:90]}"))
             s_opts = {
                 **opts,
-                "outtmpl": os.path.join(folder, f"{title}.%(ext)s"),
+                "outtmpl": f"{title}.%(ext)s",
+                "paths": {**opts.get("paths", {}), "home": opts.get("paths", {}).get("home") or folder},
                 "http_headers": {"Referer": page_url, "Origin": origin.rstrip("/")},
                 "noplaylist": True,
             }
@@ -1901,6 +1984,14 @@ class DownloaderApp:
         if it is not None:
             it.setdefault("files", set()).update(
                 f for f in (d.get("tmpfilename"), d.get("filename")) if f)
+        if it is not None and status == "downloading" and not it.get("kind"):
+            info = d.get("info_dict") or {}
+            proto = str(info.get("protocol") or "")
+            stream = bool(d.get("fragment_count") or d.get("fragment_index") is not None
+                          or info.get("requested_formats") or "+" in proto
+                          or any(p in proto for p in ("m3u8", "dash", "f4m", "ism")))
+            it["kind"] = "stream" if stream else "clip"
+            self.msg_queue.put(("kind", it["kind"]))
         if status == "downloading":
             total = d.get("total_bytes") or d.get("total_bytes_estimate") or 0
             done = d.get("downloaded_bytes") or 0
@@ -2025,14 +2116,24 @@ class DownloaderApp:
                 it["pct"] = pct
             if self.qtree.exists(iid) and not (it and it.get("cancel")):
                 status = text.split("  •")[0].replace("…", "").strip()
-                kind = "converting" if status.startswith(("Converting", "Packaging", "Processing")) \
-                    else "downloading"
+                what = (it or {}).get("kind")          # 'clip' (green) / 'stream' (orange)
+                kind = what or ("converting" if status.startswith(("Converting", "Packaging", "Processing"))
+                                else "downloading")
                 # show the speed/time-left part in the status column, the % next to the bar
                 rest = text.split("  •", 1)[1].strip() if "  •" in text else ""
                 verb = re.sub(r"\s*\d+(\.\d+)?%\s*$", "", status).strip()
-                self.qtree.set(iid, "status", f"{verb}  {rest}".strip() if rest else verb)
+                if what == "stream" and verb == "Downloading":
+                    verb = "Stitching stream"
+                label = {"clip": "Clip - ", "stream": "Stream - "}.get(what, "") + verb
+                self.qtree.set(iid, "status", f"{label}  {rest}".strip() if rest else label)
                 self._set_bar(iid, pct, kind)
             self._update_overall(text)
+        elif kind == "kind":
+            if it is not None:
+                it["kind"] = msg[1]
+                self._log(f"[{n}]   " + ("Clip - one file, downloaded exactly as is" if msg[1] == "clip"
+                                         else "Stream - downloading the pieces and stitching them "
+                                              "together out of sight"))
         elif kind == "title":
             if it is not None:
                 it["label"] = msg[1]
@@ -2048,11 +2149,12 @@ class DownloaderApp:
             text = msg[1]
             self._log(f"[{n}] {text}")
             if it and it["state"] != "removed":
+                self._drop_work(iid, it)
                 if text == "Finished!":
                     it["state"], label = "done", "✓ Done"
                     clips = self.ctx.get("clips") if self.ctx else None
                     if clips:
-                        clips.refresh(os.path.dirname(it["opts"].get("outtmpl", "")) or None)
+                        clips.refresh(self._home(it["opts"]) or None)
                     self._sweep_leftovers(auto=True)
                 elif text == "Cancelled.":
                     it["state"], label = "cancelled", "Cancelled"
@@ -2064,7 +2166,7 @@ class DownloaderApp:
                     self.qtree.set(iid, "status", label)
                     last = it.get("bar", (0, "idle"))[0]
                     if it["state"] == "done":
-                        self._set_bar(iid, 100, "done", "  100%")
+                        self._set_bar(iid, 100, it.get("kind") or "done", "  100%")
                         # show the green bar for a moment, then take it off the list
                         self.root.after(1500, lambda i=iid: self._q_drop_finished(i))
                     elif it["state"] == "failed":
@@ -2074,6 +2176,7 @@ class DownloaderApp:
             elif it:
                 if not it.get("replaced"):      # removed while running: tidy its pieces
                     self._clean_item(iid, it)
+                    self._drop_work(iid, it)
                 self.qitems.pop(iid, None)
             self._q_update_count()
             if not self._active_ids():
