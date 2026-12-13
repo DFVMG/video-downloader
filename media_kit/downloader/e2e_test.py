@@ -138,12 +138,14 @@ class Site:
                     site.resumed = site.resumed or resuming
                     return self._send_file(os.path.join(d, "big.mp4"),
                                            stall_after=None if resuming else 600_000)
-                if path.startswith("/hls/"):
+                if path.startswith(("/hls/", "/slowhls/")):
                     if not local_ref:                   # like a CDN: no Referer, no video
                         return self._refuse()
                     name = os.path.basename(path)
                     ctype = "application/vnd.apple.mpegurl" if name.endswith(".m3u8") else "video/mp2t"
-                    return self._send_file(os.path.join(d, "hls", name), ctype=ctype)
+                    slow = path.startswith("/slowhls/") and not name.endswith(".m3u8")
+                    return self._send_file(os.path.join(d, "hls", name), ctype=ctype,
+                                           rate=40_000 if slow else None)
                 if path == "/watch/embed":
                     return self._html("<html><head><title>Practice embedded video</title></head><body>"
                                       "<h1>Practice embedded video</h1><video controls width=640>"
@@ -215,7 +217,7 @@ def run(app_title: str) -> int:
                 if it.get("kind"):
                     kinds[it["url"]] = it["kind"]
                 bar = it.get("bar", (0, ""))[1]
-                if it["state"] == "active" and bar in ("clip", "stream"):
+                if bar in ("clip", "stream"):              # the colour its bar was drawn in
                     colors[it["url"]] = bar
             seen_active_max[0] = max(seen_active_max[0], len(dl._active_ids()))
             pieces_in_folder.update(leftovers())
@@ -389,6 +391,31 @@ def run(app_title: str) -> int:
         return ok, (f"was downloading (in the working folder): {had_part}; left in download folder: "
                     f"{leftovers() + media_files() or 'nothing'}; working folder left: {work_left(u)}")
     check("removing a running download cleans up", t_remove)
+    clean_out()
+
+    # 7b. remove a STREAM while it's running -> it really stops, nothing left
+    def t_remove_stream():
+        u = site.base + "/slowhls/index.m3u8"
+        add(u)
+        iid = next(i for i, it in dl.qitems.items() if it["url"] == u)
+        work = dlmod.work_dir_for(u)
+        end = time.time() + 60
+        while time.time() < end and not (os.path.isdir(work) and os.listdir(work)):
+            pump(0.2)
+        started = os.path.isdir(work) and bool(os.listdir(work))
+        pump(1.0)
+        hits_before = sum(1 for p, _ in site.hits if p.startswith("/slowhls/"))
+        dl.qtree.selection_set((iid,))
+        dl._q_remove()
+        pump(10.0)
+        hits_after = sum(1 for p, _ in site.hits if p.startswith("/slowhls/"))
+        pump(6.0)
+        still_fetching = sum(1 for p, _ in site.hits if p.startswith("/slowhls/")) > hits_after
+        ok = started and not still_fetching and not media_files() and not leftovers() and not work_left(u)
+        return ok, (f"was downloading pieces: {started}; requests before/after removing: "
+                    f"{hits_before}/{hits_after}; kept fetching afterwards: {still_fetching}; "
+                    f"left behind: {media_files() + leftovers() or 'nothing'}; working folder left: {work_left(u)}")
+    check("removing a running stream stops it and cleans up", t_remove_stream)
     clean_out()
 
     # 8. a download that gets stuck, restarted with Refresh

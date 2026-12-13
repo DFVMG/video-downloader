@@ -952,10 +952,23 @@ class DownloaderApp:
 
     def _worker(self, iid: str, url: str, opts: dict):
         self._tl.iid = iid                 # tags this thread's messages with its row
+        # Streams download several pieces at once on helper threads; bind the hooks to this
+        # row so progress, Cancel and the Clip/Stream label work from any thread.
+        opts = dict(opts)
+        opts["progress_hooks"] = [lambda d, i=iid: self._as_item(i, self._hook, d)]
+        opts["postprocessor_hooks"] = [lambda d, i=iid: self._as_item(i, self._pp_hook, d)]
         try:
             self._run(url, opts)
         finally:
             self._tl.iid = None
+
+    def _as_item(self, iid: str, fn, d):
+        prev = getattr(self._tl, "iid", None)
+        self._tl.iid = iid
+        try:
+            return fn(d)
+        finally:
+            self._tl.iid = prev
 
     def _update_overall(self, text: str | None = None):
         active = self._active_ids()
@@ -1112,6 +1125,14 @@ class DownloaderApp:
         """How much this download has written so far (the file plus its stream chunks)."""
         from media_kit.core import cleanup
         total, seen = 0, set()
+        work = (it.get("opts", {}).get("paths") or {}).get("temp")
+        if work and os.path.isdir(work):
+            for name in os.listdir(work):
+                try:
+                    total += os.path.getsize(os.path.join(work, name))
+                except OSError:
+                    pass
+            return total
         for f in it.get("files", ()):
             for p in [f] + cleanup.pieces_for(f):
                 if p in seen:
@@ -1246,6 +1267,9 @@ class DownloaderApp:
         """A single segment / init piece of a stream, not the whole video."""
         return bool(cls.SEGMENT_RE.search(urlparse(url).path))
 
+    _RESERVED: dict = {}                  # folder -> names given out this session
+    _NAME_LOCK = threading.Lock()
+
     @staticmethod
     def _stream_file_base(url: str, folder: str) -> str:
         """A readable name that never collides, e.g. 'Video 029-752-875 720p'.
@@ -1268,11 +1292,16 @@ class DownloaderApp:
             existing = os.listdir(folder)
         except OSError:
             existing = []
-        if any(f.startswith(base + ".") for f in existing):
-            n = 2
-            while any(f.startswith(f"{base} {n}.") for f in existing):
-                n += 1
-            base = f"{base} {n}"
+        with DownloaderApp._NAME_LOCK:      # downloads running side by side never share a name
+            taken = DownloaderApp._RESERVED.setdefault(folder, set())
+            def used(b):
+                return b in taken or any(f.startswith(b + ".") for f in existing)
+            if used(base):
+                n = 2
+                while used(f"{base} {n}"):
+                    n += 1
+                base = f"{base} {n}"
+            taken.add(base)
         return base
 
     def _direct_expiry_note(self, url: str):
