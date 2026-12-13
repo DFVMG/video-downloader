@@ -8,6 +8,9 @@ Command-line modes used by the build:
     --selftest [--youtube]   check bundled tools and each plugin's core functions
     --uitest                 open the window with every plugin and use the Sort tab
     --update-now             end-to-end test of the in-app updater
+    --uitest-each            open each plugin ALONE in its own window and exercise it
+    --only NAME[,NAME]       run just those plugins (used by the Plugins menu's
+                             "Open by itself"; keeps its own separate settings)
 """
 
 import os
@@ -15,7 +18,13 @@ import sys
 import time
 
 import media_kit
-media_kit.configure("Video Downloader")      # keep the existing settings folder
+
+ONLY = None
+if "--only" in sys.argv:                     # a plugin opened by itself, for testing
+    i = sys.argv.index("--only")
+    ONLY = [n for n in (sys.argv[i + 1] if i + 1 < len(sys.argv) else "").split(",") if n]
+# keep the existing settings folder; a plugin opened by itself gets its own
+media_kit.configure("#1 Video App Plugin Test" if ONLY else "Video Downloader")
 
 import tkinter as tk  # noqa: E402
 from media_kit.core.shell import AppShell, run_app  # noqa: E402
@@ -23,6 +32,125 @@ from media_kit.core.tools import find_ffmpeg  # noqa: E402
 
 APP_TITLE = "#1 Video App"
 PLUGINS = ["downloader", "torrents", "converter", "clips", "upscaler", "sorter"]
+
+
+def open_by_itself(name: str):
+    """Start a second copy of the app showing only one plugin (Plugins menu)."""
+    import subprocess as sp
+    if getattr(sys, "frozen", False):
+        cmd = [sys.executable, "--only", name]
+    else:
+        cmd = [sys.executable, os.path.abspath(__file__), "--only", name]
+    sp.Popen(cmd, start_new_session=True)
+
+
+def add_plugin_menu(root, shell):
+    """Menu bar: Plugins > Open by itself > <each plugin>."""
+    import importlib
+    bar = tk.Menu(root)
+    menu = tk.Menu(bar, tearoff=False)
+    solo = tk.Menu(menu, tearoff=False)
+    for name in PLUGINS:
+        try:
+            title = getattr(importlib.import_module(f"media_kit.{name}"), "TITLE", name.title())
+        except Exception:  # noqa: BLE001
+            title = name.title()
+        solo.add_command(label=f"{title}  ({name})", command=lambda n=name: open_by_itself(n))
+    menu.add_cascade(label="Open by itself (for testing)", menu=solo)
+    bar.add_cascade(label="Plugins", menu=menu)
+    root.config(menu=bar)
+
+
+def uitest_each() -> int:
+    """Open every plugin ALONE (no other plugins present) and exercise it a little.
+    Catches a plugin that quietly depends on another one."""
+    import subprocess as sp
+    import tempfile
+    import traceback
+    ff = find_ffmpeg()
+    t = tempfile.mkdtemp()
+    clip = os.path.join(t, "solo test.mp4")
+    sp.run([ff, "-y", "-loglevel", "error", "-f", "lavfi", "-i", "testsrc2=size=640x360:rate=25",
+            "-f", "lavfi", "-i", "sine=frequency=440", "-t", "3", "-pix_fmt", "yuv420p",
+            "-c:a", "aac", "-shortest", clip], check=True)
+    failed = []
+
+    def pump(root, secs=1.0):
+        end = time.time() + secs
+        while time.time() < end:
+            root.update()
+            time.sleep(0.05)
+
+    for name in PLUGINS:
+        errors = []
+        root = tk.Tk()
+        root.report_callback_exception = lambda *exc: errors.append("".join(traceback.format_exception(*exc))[-400:])
+        note = ""
+        try:
+            shell = AppShell(root, f"{name} alone", [name])
+            pump(root, 1.0)
+            p = shell.ctx.get(name)
+            if p is None:
+                raise RuntimeError("didn't start (see its tab)")
+            if name == "downloader":
+                note = f"download folder {p.folder_var.get()!r}"
+            elif name == "torrents":
+                note = "engine ready" if getattr(p, "engine", None) else "no torrent engine"
+                if not getattr(p, "engine", None):
+                    errors.append("torrent engine missing")
+            elif name == "converter":
+                p.add_paths([clip])
+                pump(root, 0.5)
+                note = f"{len(p.files)} file added"
+                if len(p.files) != 1:
+                    errors.append("add file")
+            elif name == "clips":
+                p.show_folder(t)
+                pump(root, 3.0)
+                note = (f"{len(p.tree.get_children())} clip listed; Convert/Upscale buttons "
+                        f"{'hidden' if not p.send_to_convert and not p.send_to_upscale else 'SHOWN'}")
+                if not p.tree.get_children():
+                    errors.append("clip not listed")
+                if p.send_to_convert or p.send_to_upscale:
+                    errors.append("buttons for missing plugins")
+            elif name == "upscaler":
+                p.add_paths([clip])
+                p._preview()
+                for _ in range(200):
+                    pump(root, 0.1)
+                    if p._imgs or "Couldn't" in p.prev_note.get():
+                        break
+                note = f"{len(p.files)} clip, preview {'shown' if p._imgs else 'MISSING: ' + p.prev_note.get()}"
+                if not p.files or not p._imgs:
+                    errors.append("preview")
+            elif name == "sorter":
+                p.folder_var.set(t)
+                p.start()
+                for _ in range(600):
+                    pump(root, 0.05)
+                    if not p.busy and p.items and not any(c.get("pending") for c in p.items.values()):
+                        break
+                pump(root, 1.0)
+                note = (f"{len(p.items)} clip identified, {len(p.tiles)} thumbnail; Open-in-Clips "
+                        f"{'off' if not p.open_in_clips else 'ON'}")
+                if not p.items or p.open_in_clips:
+                    errors.append("identify / open-in-clips")
+            pump(root, 0.5)
+            shell.ctx.shutdown()
+        except Exception as e:  # noqa: BLE001
+            errors.append(str(e))
+        finally:
+            try:
+                root.destroy()
+            except Exception:  # noqa: BLE001
+                pass
+        print(f"{name} alone: {'OK' if not errors else 'FAILED'} - {note}")
+        for e in errors:
+            print("     ", e.replace(chr(10), chr(10) + "      "))
+        if errors:
+            failed.append(name)
+    print("Plugins alone:", "OK" if not failed else f"FAILED {failed}")
+    return 1 if failed else 0
 
 
 def main():
@@ -110,6 +238,8 @@ def main():
         from media_kit.sorter import sort_tab
         rc |= 1 if sort_tab.selftest(ff) else 0
         sys.exit(rc if support else 1)
+    if "--uitest-each" in sys.argv:         # used by the build: every plugin on its own
+        sys.exit(uitest_each())
     if "--uitest" in sys.argv:              # used by the build: open every tab and use the Sort tab
         root = tk.Tk()
         app = AppShell(root, APP_TITLE, PLUGINS)
@@ -163,7 +293,13 @@ def main():
         print("UI test:", "OK" if not problems else f"FAILED {problems}")
         root.destroy()
         sys.exit(1 if problems else 0)
-    run_app(APP_TITLE, PLUGINS)
+    if ONLY:
+        run_app(f"{APP_TITLE} - plugin test: {', '.join(ONLY)}", ONLY)
+        return
+    root = tk.Tk()
+    shell = AppShell(root, APP_TITLE, PLUGINS)
+    add_plugin_menu(root, shell)
+    root.mainloop()
 
 
 if __name__ == "__main__":

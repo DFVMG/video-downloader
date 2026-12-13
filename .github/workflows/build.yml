@@ -190,6 +190,10 @@ jobs:
         run: |
           "dist/#1 Video App.app/Contents/MacOS/#1 Video App" --uitest
 
+      - name: Each plugin on its own (opens alone and does its basic job)
+        run: |
+          "dist/#1 Video App.app/Contents/MacOS/#1 Video App" --uitest-each
+
       - name: Smoke test (app opens and stays open)
         run: |
           "dist/#1 Video App.app/Contents/MacOS/#1 Video App" &
