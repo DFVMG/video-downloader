@@ -235,6 +235,39 @@ def main():
             ok, err = ct.run_ffmpeg(cmd, info["duration"])
             print(f"converter {cont}/{vc}/{ac}: {'OK' if ok else 'FAILED ' + err[-200:]}")
             rc |= 0 if ok else 1
+        # Speed: the same 1080p VP9 video to H.264 three ways (informational, plus a check
+        # that the faster way still makes a good file)
+        try:
+            from media_kit.core.tools import hw_decode_args, vt_speed_args
+            big = os.path.join(t, "speed.webm")
+            sp.run([ff, "-y", "-loglevel", "error", "-f", "lavfi", "-i", "testsrc2=size=1920x1080:rate=30",
+                    "-t", "8", "-c:v", "libvpx-vp9", "-deadline", "realtime", "-cpu-used", "8",
+                    "-b:v", "4M", big], check=True)
+            binfo = ct.probe(fp, big)
+            encs = ct.available_encoders(ff)
+            new_cmd = ct.build_command(ff, big, os.path.join(t, "fast.mp4"), "mp4", "h264", "aac", 2, 0, 0,
+                                       True, encs, binfo)
+            old_cmd = [a for a in new_cmd if a not in ("-hwaccel", "videotoolbox", "-prio_speed")]
+            old_cmd = [a for i, a in enumerate(old_cmd) if not (a == "1" and i and old_cmd[i - 1] == "-prio_speed")]
+            old_cmd[old_cmd.index(os.path.join(t, "fast.mp4"))] = os.path.join(t, "old.mp4")
+            sw_cmd = ct.build_command(ff, big, os.path.join(t, "sw.mp4"), "mp4", "h264", "aac", 2, 0, 0,
+                                      False, encs, binfo)
+            times = {}
+            for label, cmd, out in (("all on the processor", sw_cmd, "sw.mp4"),
+                                    ("hardware encode (before)", old_cmd, "old.mp4"),
+                                    ("hardware decode+encode, speed first (now)", new_cmd, "fast.mp4")):
+                t0 = time.time()
+                ok, err = ct.run_ffmpeg(cmd, binfo["duration"])
+                o = ct.probe(fp, os.path.join(t, out)) if ok else {}
+                good = ok and abs((o.get("duration") or 0) - 8) < 0.5 and o.get("height") == 1080
+                times[label] = time.time() - t0
+                print(f"convert speed - {label}: {times[label]:.1f} s {'OK' if good else 'FAILED ' + err[-160:]}")
+                if label.endswith("(now)"):
+                    rc |= 0 if good else 1
+            print(f"convert speed - decode on graphics chip available: {bool(hw_decode_args(ff))}; "
+                  f"speed-first switch available: {bool(vt_speed_args(ff, 'h264_videotoolbox'))}")
+        except Exception as e:  # noqa: BLE001
+            print(f"convert speed - couldn't measure: {e}")
         from media_kit.clips import clips_tab
         ffplay = os.path.join(os.path.dirname(ff), "ffplay")
         print(f"clip player (ffplay): {'OK' if os.path.exists(ffplay) else 'MISSING'}")

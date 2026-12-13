@@ -401,6 +401,16 @@ def build_command(ffmpeg: str, src: str, dst: str, container: str, vcodec: str, 
                 cmd += ["-vf", ",".join(filters)]
             out_h = min(height, src_h) if (height and src_h) else (height or src_h)
             cmd += ["-c:v", enc] + video_args(enc, q, out_h, container)
+            if prefer_hw:
+                # Speed: decode on the graphics chip too, and let Apple's encoder favour
+                # speed (except at 'Best'). A failure retries everything in software.
+                from media_kit.core.tools import hw_decode_args, vt_speed_args
+                dec = hw_decode_args(ffmpeg)
+                if dec:
+                    i = cmd.index("-i")
+                    cmd[i:i] = dec
+                if q >= 1:
+                    cmd += vt_speed_args(ffmpeg, enc)
             if vcodec == "xvid" and container == "avi":
                 cmd += ["-vtag", "XVID"]
 
@@ -892,7 +902,7 @@ class ConvertTab:
                 self.msgs.put(("row", iid, "Cancelled"))
                 break
             # Hardware encoder unavailable? Retry once in software.
-            if not ok and job["hw"] and "videotoolbox" in " ".join(cmd):
+            if not ok and job["hw"] and "videotoolbox" in " ".join(cmd) and not self.cancel:
                 cmd = build_command(self.ffmpeg, src, dst, job["container"], job["vcodec"],
                                     job["acodec"], job["q"], job["height"], job["fps"], False,
                                     self.encoders, info, job["subs"])

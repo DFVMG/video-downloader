@@ -329,8 +329,10 @@ def convert_to_mp4(ffmpeg: str, path: str, on_progress=None, is_cancelled=None) 
     use_hevc = m["height"] > 1080 or m["hdr"]
 
     def build(encoder: str) -> list[str]:
+        from media_kit.core.tools import hw_decode_args, vt_speed_args
+        dec = hw_decode_args(ffmpeg) if encoder == "hw" else []   # read on the graphics chip too
         cmd = [ffmpeg, "-y", "-hide_banner", "-loglevel", "error", "-nostats",
-               "-progress", "pipe:1", "-i", path, "-map", "0:v:0", "-map", "0:a:0?"]
+               "-progress", "pipe:1", *dec, "-i", path, "-map", "0:v:0", "-map", "0:a:0?"]
         if v_ok:
             cmd += ["-c:v", "copy"]
             if m["vcodec"] == "hevc":
@@ -338,11 +340,12 @@ def convert_to_mp4(ffmpeg: str, path: str, on_progress=None, is_cancelled=None) 
         elif encoder == "hw":
             if use_hevc:
                 cmd += ["-c:v", "hevc_videotoolbox", "-tag:v", "hvc1",
-                        "-b:v", _video_bitrate(m["height"], True)]
+                        "-b:v", _video_bitrate(m["height"], True), *vt_speed_args(ffmpeg, "hevc_videotoolbox")]
                 if m["hdr"]:
                     cmd += ["-pix_fmt", "p010le", "-profile:v", "main10"]
             else:
-                cmd += ["-c:v", "h264_videotoolbox", "-b:v", _video_bitrate(m["height"], False)]
+                cmd += ["-c:v", "h264_videotoolbox", "-b:v", _video_bitrate(m["height"], False),
+                        *vt_speed_args(ffmpeg, "h264_videotoolbox")]
         else:                                    # software fallback
             cmd += ["-c:v", "libx264", "-preset", "veryfast", "-crf", "20", "-pix_fmt", "yuv420p"]
         cmd += ["-c:a", "copy"] if a_ok else ["-c:a", "aac", "-b:a", "192k"]

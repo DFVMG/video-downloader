@@ -52,3 +52,34 @@ def find_deno() -> str | None:
         candidates.append(found)
     candidates += [os.path.expanduser("~/.deno/bin/deno"), "/opt/homebrew/bin/deno", "/usr/local/bin/deno"]
     return _first_runnable(candidates)
+
+
+# --- Speed-ups on Apple chips ------------------------------------------------
+_CAPS: dict = {}
+
+
+def _ff_text(ffmpeg: str, *args) -> str:
+    import subprocess
+    key = (ffmpeg,) + args
+    if key not in _CAPS:
+        try:
+            r = subprocess.run([ffmpeg, "-hide_banner", *args], capture_output=True, text=True, timeout=20)
+            _CAPS[key] = (r.stdout or "") + (r.stderr or "")
+        except Exception:  # noqa: BLE001
+            _CAPS[key] = ""
+    return _CAPS[key]
+
+
+def hw_decode_args(ffmpeg: str | None) -> list[str]:
+    """Read (decode) the original video on the Mac's graphics chip when it can.
+    ffmpeg quietly falls back to the processor for formats the chip can't decode."""
+    if ffmpeg and sys.platform == "darwin" and "videotoolbox" in _ff_text(ffmpeg, "-hwaccels"):
+        return ["-hwaccel", "videotoolbox"]
+    return []
+
+
+def vt_speed_args(ffmpeg: str | None, encoder: str) -> list[str]:
+    """Ask Apple's hardware encoder to favour speed (newer ffmpeg builds only)."""
+    if ffmpeg and "videotoolbox" in encoder and "prio_speed" in _ff_text(ffmpeg, "-h", f"encoder={encoder}"):
+        return ["-prio_speed", "1"]
+    return []
