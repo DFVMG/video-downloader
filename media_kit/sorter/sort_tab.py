@@ -198,6 +198,12 @@ CREDIT_RX = re.compile(r"(?i)\b(?:starring|featuring|feat\.?|cast|pornstars?|mod
                        r"\s*[:\-]\s*([^\n|;]{3,120})")
 
 
+SOFTWARE = re.compile(r"(?i)\b(?:converter|convert|encoder|encoded|handbrake|videoproc|lavf|ffmpeg|libav|"
+                      r"premiere|final cut|imovie|davinci|resolve|camtasia|obs|bandicam|wondershare|filmora|"
+                      r"movavi|vlc|quicktime|capcut|adobe|apple|software|downloader|recorder|editor|studio|"
+                      r"www\.|https?:|\.(?:com|net|org|to|cc|xxx|tv)\b)")
+
+
 def meta_performers(c: dict) -> list[str]:
     """Performer names written in the file's own metadata (tags, comments, Get Info)."""
     tags = c.get("tags") or {}
@@ -218,6 +224,8 @@ def meta_performers(c: dict) -> list[str]:
                 raw.append(m.group(1))
     out = []
     for r in raw:
+        if SOFTWARE.search(str(r)):
+            continue                                    # 'VideoProc Converter', 'HandBrake 1.6' ...
         for part in re.split(r"\s*(?:,|;|/|&|\band\b|\+)\s*", str(r)):
             part = part.strip(" .\"'")
             if 3 <= len(part) <= 40 and 1 <= len(part.split()) <= 4 and not re.search(r"\d|https?:", part) \
@@ -986,23 +994,37 @@ def _words(t: str) -> list[str]:
     return re.findall(r"[A-Za-z][A-Za-z'.]*[A-Za-z]|[A-Za-z]", t)
 
 
-FOLDER_STOP = set("""video videos music movie movies film films clip clips cover covers book books folder
-folders untitled new old misc stuff files file collection collections favorite favorites favourites archive
-sorted unsorted done todo to sort keep best full fat guy guys gay dark photos photo pictures picture
-download downloads backup back up drive temp tmp other others random mixed various part parts season
-series episode episodes compilation compilations my the and of""".split())
+# Folder names that are never a performer: system, sorting and media-type folders.
+NOT_A_PERFORMER = re.compile(
+    r"(?i)^(?:clips?|videos?|movies?|films?|tv|tv shows?|shows?|series|music|music videos?|downloads?|"
+    r"desktop|documents|untitled folder.*|new folder.*|sorted|unsorted|to sort|done|misc|other|others|temp|tmp|"
+    r"backup|back ?up|.*back ?up|my passport.*|volumes|users|sample clips|book covers?|covers?|pictures?|photos?|"
+    r"1 person|group \(2\+\)|no people|people|audio only|duplicates.*|not looked at|unknown.*|"
+    r"\d{3,4}p|[248]k|\d{4}(?:-\d{2}.*)?|season ?\d+|s\d+|"
+    # categories, not people
+    r"bbw|pawg|milf|milfs|gilf|teen|teens|amateur|amateurs|asian|asians|ebony|black|white|latina|latinas|"
+    r"interracial|ir|gay|lesbian|lesbians|trans|shemale|bi|solo|anal|oral|pov|hentai|jav|cosplay|"
+    r"threesome|threesomes|3 ?way|foursome|group|gangbang|orgy|compilation|compilations|best|favorites?|"
+    r"favourites?|top|new|old|full|full films?|full movies?|fat|fat guy|dark|vintage|classic|retro|"
+    r"public|outdoor|massage|bdsm|fetish|feet|creampie|blowjob|big tits|big ass|busty|petite|mature|"
+    r"homemade|webcam|cam|onlyfans|of|leaks?|premium|outdoors?|thick|tranny|midget|muscular|oiled|hot ?wife|"
+    r"\d0s|small .+|big .+|huge .+|.+ girls|.+ models?|.+ casting|art .+|blowjobs?|anals?|bbc|cuckold)$")
 
 
 def folder_hint(c: dict) -> str:
-    """The clip's folder name, when it looks like a person's name the user filed it under:
-    2-3 words of letters (e.g. 'cassie lenior'), none of them ordinary words like 'videos' or 'best'."""
-    f = os.path.basename(os.path.dirname(c.get("path", "")))
-    words = f.split()
-    if not 2 <= len(words) <= 3 or GENERIC_FOLDERS.match(f) or re.search(r"[^A-Za-z.' -]", f):
-        return ""
-    if any(w.lower().strip(".'") in FOLDER_STOP or w.lower() in NAME_STOP for w in words):
-        return ""
-    return " ".join(w[:1].upper() + w[1:] for w in words) if f == f.lower() else f
+    """The performer from the folder the clip is filed in: the nearest enclosing folder that isn't
+    a system or sorting folder (Clips, Downloads, Sorted, 1080p, Season 1 ...)."""
+    d = os.path.dirname(c.get("path", ""))
+    for _ in range(3):
+        f = os.path.basename(d)
+        if not f or d in ("/", "") or os.path.dirname(d) in ("/Volumes", "/Users", "/"):
+            return ""                                  # reached the drive or home folder
+        if not NOT_A_PERFORMER.match(f.strip()) and len(f.strip()) >= 2 and len(f.split()) <= 4 \
+                and not re.search(r"[\\/]", f):
+            f = " ".join(f.split())
+            return " ".join(w[:1].upper() + w[1:] for w in f.split()) if f == f.lower() else f
+        d = os.path.dirname(d)
+    return ""
 
 
 def suggest_names(clips: list[dict], limit: int = 60) -> list[tuple[str, int]]:
@@ -1177,6 +1199,31 @@ def length_label(secs: float) -> str:
 DETAIL_SUFFIX = re.compile(r"(?:_(?:\d{3,4}p|2K|4K|8K))?(?:_(?:\d+h)?\d{1,4}m(?:\d{2}s)?)?(?: \(\d+\))?$")
 
 
+SCENE_RELEASE = re.compile(r"^[A-Za-z0-9]+\.(?:\d{2}\.){3}(.+)$")      # Site.15.12.25.Names.Title.XXX...
+TITLE_JUNK_WORD = re.compile(
+    r"(?i)^(?:\d{4,}|\d+[_-]?(?:p|m|hd|hq|sd)|\d{3,4}p\d*|hq|hd|sd|lq|h\.?26[45]|x26[45]|hevc|avc|mp4|mkv|"
+    r"xxx|internal|web-?dl|webrip|uhd|\d+fps|3d|vr|sbs|ktr|\w+\.(?:com|net|org|to|cc|xxx|tv|me))$")
+WATERMARK = re.compile(r"(?i)(?:\b\w+\.(?:to|cc|com|net|org|xxx|tv|me)\b.*\b(?:download|rips?|free|porn)|"
+                       r"\bdownloads?\b|\bvisit\b|\bwww\.)")
+
+
+def strip_title_junk(t: str) -> str:
+    """Drop download numbers, quality tags, codecs, site addresses and release-group bits from a title."""
+    m = SCENE_RELEASE.match(t.strip())
+    if m:                                                  # scene release: keep only the names and title
+        rest = m.group(1).split(".")
+        for i, w in enumerate(rest):
+            if MOVIE_JUNK.match(w) or w.upper() in ("XXX", "MP4-KTR") or re.match(r"(?i)^(?:xxx|mp4)\b", w):
+                rest = rest[:i]
+                break
+        t = " ".join(rest)
+    words = re.split(r"[\s_]+", t)
+    keep = [w for w in words if w and not TITLE_JUNK_WORD.match(w.strip("()[]-.,"))]
+    t = " ".join(keep)
+    t = re.sub(r"(?i)\s*[-.]?\b(?:mp4|mkv)\s*-\s*\w+$", "", t)
+    return re.sub(r"\s{2,}", " ", t).strip(" -–—:|.,_")
+
+
 def clip_title(c: dict) -> str:
     """The clip's title: what the site called it, else its own title tag, else a cleaned-up file name."""
     src = c.get("source") or {}
@@ -1186,18 +1233,28 @@ def clip_title(c: dict) -> str:
         if not raw or raw.lower() in (c.get("name", "").lower(), stem.lower()) and raw is not stem:
             continue
         t = DETAIL_SUFFIX.sub("", raw) if raw is stem else raw          # don't stack _720p_28m24s twice
-        t = _deslug(t)
+        if raw is not stem and WATERMARK.search(t):
+            continue                                        # 'PornRips.to - HEVC x265 Porn Downloads'
+        if not SCENE_RELEASE.match(t.strip()):
+            t = re.sub(r"(?i)\b[\w-]+\.(?:com|net|org|to|cc|xxx|tv|me)\b", " ", t)   # site addresses
+        t = re.sub(r"(?i)(?<=[a-z])\d{3,4}p(?=\b|[._ -])", " ", t)                  # '3way1080p'
+        t = _deslug(t) if not SCENE_RELEASE.match(t.strip()) else t
         t = SITE_JUNK.sub("", t)
         t = re.sub(r"(?i)\b(?:\d{3,4}p|uhd|full ?hd|4k|2k)\b", " ", t)
         t = re.sub(r"\s{2,}", " ", t).strip(" -–—:|.,_")
+        if raw is not stem and WATERMARK.search(t):
+            continue                                        # 'PornRips.to - HEVC x265 Porn Downloads'
+        t = strip_title_junk(t)
         t = re.sub(r'[/:\\\x00-\x1f]', "-", t)
+        if NOT_A_TITLE.match(t) and raw is not stem:
+            continue                                        # a site's filler title like 'Hqcollect'
         if NOT_A_TITLE.match(t) and raw is stem:
             return re.sub(r"\s+", "_", t) if " " in t else t     # IMG_4432 stays IMG_4432
         if len(re.sub(r"[^A-Za-z0-9]", "", t)) >= 2:
             if t == t.lower():
                 t = " ".join(w[:1].upper() + w[1:] for w in t.split())
             return t[:150]
-    return stem
+    return ""
 
 
 def clip_performer(c: dict) -> str:
@@ -1209,14 +1266,26 @@ def clip_performer(c: dict) -> str:
 
 
 def titled_with_performer(c: dict) -> str:
-    """The clip's title, with the performer put in front when the title doesn't already name them."""
+    """The clip's title with the performer always first: 'Performer - rest of the title'.
+    If the title already names them somewhere else, that mention is moved to the front."""
     title = clip_title(c)
     who = clip_performer(c)
-    if who:
-        flat = re.sub(r"[^0-9a-z]+", "", title.lower())
-        if re.sub(r"[^0-9a-z]+", "", who.lower()) not in flat:
-            title = f"{who} - {title}"
-    return title
+    if not who:
+        return title or decode_name(os.path.splitext(c.get("name", ""))[0])
+    if NOT_A_TITLE.match(title) or NOT_A_TITLE.match(title.replace("_", " ")):
+        title = ""                                      # 'IMG_4432', 'Hqcollect' say nothing - name alone
+    def norm(t):
+        return re.sub(r"[^0-9a-z]+", "", t.lower())
+    if title and norm(title).startswith(norm(who)):
+        return title                                    # already first
+    parts = [re.escape(w) for w in who.split()]
+    rest = re.sub(r"(?i)\b" + r"[\s._-]*".join(parts) + r"\b", " ", title)
+    rest = re.sub(r"\s*(?:,\s*){2,}", ", ", rest)
+    rest = re.sub(r"\s*[-–—]\s*(?:,|&|and)\s*", " - ", rest)      # 'Title - , Other' -> 'Title - Other'
+    rest = re.sub(r"\s*(?:,|&)\s*[-–—]\s*", " - ", rest)
+    rest = re.sub(r"\s{2,}", " ", rest).strip(" -–—:,&|")
+    rest = re.sub(r"(?i)^(?:with|and|feat\.?|ft\.?|starring|in)\s+", "", rest)
+    return f"{who} - {rest}" if rest else who
 
 
 def details_name(c: dict) -> str:
@@ -1516,6 +1585,8 @@ class SortTab:
         ttk.Label(top, text="Folder:").pack(side="left")
         start = self.load_setting("sort_folder", None) or \
             (self.clips_folder() if self.clips_folder else clips_tab.DEFAULT_FOLDER)
+        if not self.open_in_clips:
+            start = ""                     # standalone app: every launch starts with a blank viewer
         self.folder_var = tk.StringVar(value=start)
         fe = ttk.Entry(top, textvariable=self.folder_var, width=30)
         fe.pack(side="left", padx=4, fill="x", expand=True)
@@ -1657,7 +1728,11 @@ class SortTab:
         self.info.configure(yscrollcommand=isb.set)
         self.info.pack(side="left", fill="both", expand=True)
         isb.pack(side="right", fill="y")
-        self._set_info("Click Choose clips… or Whole folder… to start.\n\nThe app reads each clip's details, "
+        self._set_info("Click Choose clips… or Whole folder… to start.\n\nThen click ▶ Update clips: it reads "
+                       "each file and shows the new names before anything changes - clips as "
+                       "Performer - Title_720p_28m, movies as Title_2021_1080, TV as Title_S01.E01_1080p.\n\n"
+                       "Everything happens on this Mac - nothing is uploaded." if not self.open_in_clips else
+                       "Choose a folder and click Identify clips.\n\nThe app reads each clip's details, "
                        "works out where it came from, looks at a few frames and listens to the sound to "
                        "tag what's in it, and finds duplicates. Then sort them into folders below.\n\n"
                        "Everything happens on this Mac - nothing is uploaded.")
@@ -3016,7 +3091,7 @@ def selftest(ffmpeg: str) -> int:
     hq["path"] = "/x/baby cakes/" + hq["name"]
     hq["source"] = find_source(hq["path"], {}, {})
     dc["path"] = "/x/baby cakes/" + dc["name"]
-    checks["performer from folder"] = details_name(hq) == "Baby Cakes - Hqcollect 6216_1080p_51m.mp4" \
+    checks["performer from folder"] = details_name(hq) == "Baby Cakes_1080p_51m.mp4" \
         and details_name(dc) == "Baby Cakes Bounces On A Big Ball_720p_28m.mp4"
     checks["rename from details"] = details_name(dc) == "Baby Cakes Bounces On A Big Ball_720p_28m.mp4" \
         and details_name(again2) == details_name(dc) and quality_label(2560, 1440) == "2K" \
@@ -3043,10 +3118,37 @@ def selftest(ffmpeg: str) -> int:
     mixed = [{"name": "Dead.End.2003.1080p.WEBRip.x264-[YTS.AM].mp4", "path": "/m/Dead.End.2003.1080p.WEBRip.x264-[YTS.AM].mp4"},
              dict(dc, path="/x/baby cakes/" + dc["name"])]
     names = [os.path.basename(b) for _, b in plan_details_rename(mixed)]
-    checks["folder names that aren't people"] = not folder_hint({"path": "/a/Music Videos/x.mp4"}) and \
-        not folder_hint({"path": "/a/Book Covers/x.mp4"}) and not folder_hint({"path": "/a/fat guy/x.mp4"}) and \
-        not folder_hint({"path": "/a/Full Film/x.mp4"}) and folder_hint({"path": "/a/cassie lenior/x.mp4"}) == \
-        "Cassie Lenior" and not folder_hint({"path": "/a/untitled folder/x.mp4"})
+    checks["folder names that aren't people"] = not folder_hint({"path": "/Volumes/D/Music Videos/x.mp4"}) and \
+        not folder_hint({"path": "/Volumes/D/Book Covers/x.mp4"}) and \
+        folder_hint({"path": "/Volumes/D/Clips/cassie lenior/x.mp4"}) == "Cassie Lenior" and \
+        folder_hint({"path": "/Volumes/D/Clips/Zariah/x.mp4"}) == "Zariah" and \
+        folder_hint({"path": "/Volumes/D/Clips/dafna may/Sorted/1080p/x.mp4"}) == "Dafna May" and \
+        not folder_hint({"path": "/Volumes/D/Clips/x.mp4"}) and not folder_hint({"path": "/Volumes/D/x.mp4"}) \
+        and not folder_hint({"path": "/Users/me/Downloads/untitled folder/x.mp4"})
+    nf = {"name": "Jerking His Joystick - Barbie Crystal, Xander Corvus_720p_35m.mp4",
+          "path": "/Volumes/D/Clips/Barbie Crystal/Jerking His Joystick - Barbie Crystal, Xander Corvus_720p_35m.mp4",
+          "source": {}}
+    z = {"name": "Washes Up And Fucks_720p_29m.mp4", "path": "/Volumes/D/Clips/Zariah/Washes Up And Fucks_720p_29m.mp4",
+         "source": {}}
+    jf = lambda n, t="": titled_with_performer({"name": n, "path": "/Volumes/D/Clips/Ana Foxx/" + n,
+                                                "tags": {"title": t} if t else {}, "source": {}})
+    checks["junk left out of names"] = jf("10025476_hq.mp4") == "Ana Foxx" and \
+        jf("1444748_720m.mp4") == "Ana Foxx" and jf("1080p.h264.mp4") == "Ana Foxx" and \
+        jf("12588923-1080p.mp4", "PornRips.to - HEVC x265 Porn Downloads") == "Ana Foxx" and \
+        jf("12532282-480p.mp4", "mydaddy.cc") == "Ana Foxx" and \
+        jf("3way1080p.h264.mp4") == "Ana Foxx - 3way" and \
+        jf("x.mp4", "KellyMadison.15.12.25.Ana.Foxxx.And.Nyomi.Banxxx.Three.Years.Old.Re-Posted.Update.From. .INTERNAL. .MP4-KTR") \
+        .startswith("Ana Foxxx And Nyomi Banxxx Three Years Old") and \
+        not meta_performers({"tags": {"artist": "VideoProc Converter"}})
+    if not checks["junk left out of names"]:
+        print("   junk got:", [jf("10025476_hq.mp4"), jf("1444748_720m.mp4"), jf("1080p.h264.mp4"),
+              jf("12588923-1080p.mp4", "PornRips.to - HEVC x265 Porn Downloads"), jf("12532282-480p.mp4", "mydaddy.cc"),
+              jf("3way1080p.h264.mp4"), jf("x.mp4", "KellyMadison.15.12.25.Ana.Foxxx.And.Nyomi.Banxxx.Three.Years.Old.Re-Posted.Update.From. .INTERNAL. .MP4-KTR")])
+    checks["performer always first"] = titled_with_performer(nf) == \
+        "Barbie Crystal - Jerking His Joystick - Xander Corvus" and \
+        titled_with_performer(z) == "Zariah - Washes Up And Fucks"
+    if not checks["performer always first"]:
+        print("   first got:", titled_with_performer(nf), "|", titled_with_performer(z))
     tv = [("Killing.Eve.S01E01.1080p.BluRay.x264-YELLOWBiRD.mkv", "Killing Eve_S01.E01_1080p.mkv"),
           ("the.office.us.s03e12.720p.web.h264.mp4", "The Office Us_S03.E12_720p.mp4"),
           ("Killing Eve - 2x05 - Nice Face [1080p].mkv", "Killing Eve_S02.E05_1080p.mkv"),
