@@ -24,6 +24,12 @@ jobs:
           - runner: macos-latest       # Apple Silicon
             arch: arm64
             name: arm64
+          - runner: macos-26           # Apple Silicon, newer image (backup)
+            arch: arm64
+            name: arm64-b
+          - runner: macos-15-intel     # Intel (backup; runs on Apple chips via Rosetta)
+            arch: intel
+            name: intel
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 45
     steps:
