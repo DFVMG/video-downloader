@@ -37,11 +37,7 @@ PLUGINS = ["downloader", "torrents", "converter", "clips", "upscaler", "sorter"]
 def open_by_itself(name: str):
     """Start a second copy of the app showing only one plugin (Plugins menu)."""
     import subprocess as sp
-    if getattr(sys, "frozen", False):
-        cmd = [sys.executable, "--only", name]
-    else:
-        cmd = [sys.executable, os.path.abspath(__file__), "--only", name]
-    sp.Popen(cmd, start_new_session=True)
+    sp.Popen(_self_cmd("--only", name), start_new_session=True)
 
 
 def add_plugin_menu(root, shell):
@@ -61,9 +57,40 @@ def add_plugin_menu(root, shell):
     root.config(menu=bar)
 
 
+def _self_cmd(*args) -> list[str]:
+    """Command that starts this app again (packaged app or the script)."""
+    if getattr(sys, "frozen", False):
+        return [sys.executable, *args]
+    return [sys.executable, os.path.abspath(__file__), *args]
+
+
 def uitest_each() -> int:
-    """Open every plugin ALONE (no other plugins present) and exercise it a little.
-    Catches a plugin that quietly depends on another one."""
+    """Open every plugin ALONE - each in a fresh copy of the app, like another app
+    using just that plugin - and exercise it. Catches hidden dependencies between plugins."""
+    import subprocess as sp
+    failed = []
+    for name in PLUGINS:
+        err = ""
+        try:
+            r = sp.run(_self_cmd("--uitest-one", name), capture_output=True, text=True, timeout=240)
+            out, err, rc = r.stdout.strip(), r.stderr or "", r.returncode
+        except sp.TimeoutExpired as e:
+            got = e.stdout or ""
+            out = (got.decode("utf-8", "replace") if isinstance(got, bytes) else got).strip() + "\n(timed out)"
+            rc = -1
+        lines = [l for l in out.splitlines() if l.strip()]
+        print("\n".join(lines) if lines else f"{name} alone: FAILED - no report (exit code {rc})", flush=True)
+        if rc != 0 or not any(l.startswith(f"{name} alone: OK") for l in lines):
+            failed.append(name)
+            for l in err.strip().splitlines()[-6:]:
+                print("      |", l[:200], flush=True)
+    print("Plugins alone:", "OK" if not failed else f"FAILED {failed}", flush=True)
+    return 1 if failed else 0
+
+
+def uitest_one(name: str):
+    """One plugin alone in this window; print a one-line report, then exit at once
+    (so background threads can't trip over a closing window)."""
     import subprocess as sp
     import tempfile
     import traceback
@@ -73,84 +100,73 @@ def uitest_each() -> int:
     sp.run([ff, "-y", "-loglevel", "error", "-f", "lavfi", "-i", "testsrc2=size=640x360:rate=25",
             "-f", "lavfi", "-i", "sine=frequency=440", "-t", "3", "-pix_fmt", "yuv420p",
             "-c:a", "aac", "-shortest", clip], check=True)
-    failed = []
+    errors, note = [], ""
+    root = tk.Tk()
+    root.report_callback_exception = lambda *exc: errors.append("".join(traceback.format_exception(*exc))[-400:])
 
-    def pump(root, secs=1.0):
+    def pump(secs=1.0):
         end = time.time() + secs
         while time.time() < end:
             root.update()
             time.sleep(0.05)
 
-    for name in PLUGINS:
-        errors = []
-        root = tk.Tk()
-        root.report_callback_exception = lambda *exc: errors.append("".join(traceback.format_exception(*exc))[-400:])
-        note = ""
-        try:
-            shell = AppShell(root, f"{name} alone", [name])
-            pump(root, 1.0)
-            p = shell.ctx.get(name)
-            if p is None:
-                raise RuntimeError("didn't start (see its tab)")
-            if name == "downloader":
-                note = f"download folder {p.folder_var.get()!r}"
-            elif name == "torrents":
-                note = "engine ready" if getattr(p, "engine", None) else "no torrent engine"
-                if not getattr(p, "engine", None):
-                    errors.append("torrent engine missing")
-            elif name == "converter":
-                p.add_paths([clip])
-                pump(root, 0.5)
-                note = f"{len(p.files)} file added"
-                if len(p.files) != 1:
-                    errors.append("add file")
-            elif name == "clips":
-                p.show_folder(t)
-                pump(root, 3.0)
-                note = (f"{len(p.tree.get_children())} clip listed; Convert/Upscale buttons "
-                        f"{'hidden' if not p.send_to_convert and not p.send_to_upscale else 'SHOWN'}")
-                if not p.tree.get_children():
-                    errors.append("clip not listed")
-                if p.send_to_convert or p.send_to_upscale:
-                    errors.append("buttons for missing plugins")
-            elif name == "upscaler":
-                p.add_paths([clip])
-                p._preview()
-                for _ in range(200):
-                    pump(root, 0.1)
-                    if p._imgs or "Couldn't" in p.prev_note.get():
-                        break
-                note = f"{len(p.files)} clip, preview {'shown' if p._imgs else 'MISSING: ' + p.prev_note.get()}"
-                if not p.files or not p._imgs:
-                    errors.append("preview")
-            elif name == "sorter":
-                p.folder_var.set(t)
-                p.start()
-                for _ in range(600):
-                    pump(root, 0.05)
-                    if not p.busy and p.items and not any(c.get("pending") for c in p.items.values()):
-                        break
-                pump(root, 1.0)
-                note = (f"{len(p.items)} clip identified, {len(p.tiles)} thumbnail; Open-in-Clips "
-                        f"{'off' if not p.open_in_clips else 'ON'}")
-                if not p.items or p.open_in_clips:
-                    errors.append("identify / open-in-clips")
-            pump(root, 0.5)
-            shell.ctx.shutdown()
-        except Exception as e:  # noqa: BLE001
-            errors.append(str(e))
-        finally:
-            try:
-                root.destroy()
-            except Exception:  # noqa: BLE001
-                pass
-        print(f"{name} alone: {'OK' if not errors else 'FAILED'} - {note}")
-        for e in errors:
-            print("     ", e.replace(chr(10), chr(10) + "      "))
-        if errors:
-            failed.append(name)
-    print("Plugins alone:", "OK" if not failed else f"FAILED {failed}")
-    return 1 if failed else 0
+    try:
+        shell = AppShell(root, f"{name} alone", [name])
+        pump(1.0)
+        p = shell.ctx.get(name)
+        if p is None:
+            raise RuntimeError("didn't start (see its tab)")
+        if name == "downloader":
+            note = f"download folder {p.folder_var.get()!r}"
+        elif name == "torrents":
+            note = "engine ready" if getattr(p, "engine", None) else "no torrent engine"
+            if not getattr(p, "engine", None):
+                errors.append("torrent engine missing")
+        elif name == "converter":
+            p.add_paths([clip])
+            pump(0.5)
+            note = f"{len(p.files)} file added"
+            if len(p.files) != 1:
+                errors.append("add file")
+        elif name == "clips":
+            p.show_folder(t)
+            pump(3.0)
+            note = (f"{len(p.tree.get_children())} clip listed; Convert/Upscale buttons "
+                    f"{'hidden' if not p.send_to_convert and not p.send_to_upscale else 'SHOWN'}")
+            if not p.tree.get_children():
+                errors.append("clip not listed")
+            if p.send_to_convert or p.send_to_upscale:
+                errors.append("buttons for missing plugins")
+        elif name == "upscaler":
+            p.add_paths([clip])
+            p._preview()
+            for _ in range(200):
+                pump(0.1)
+                if p._imgs or "Couldn't" in p.prev_note.get():
+                    break
+            note = f"{len(p.files)} clip, preview {'shown' if p._imgs else 'MISSING: ' + p.prev_note.get()}"
+            if not p.files or not p._imgs:
+                errors.append("preview")
+        elif name == "sorter":
+            p.folder_var.set(t)
+            p.start()
+            for _ in range(600):
+                pump(0.05)
+                if not p.busy and p.items and not any(c.get("pending") for c in p.items.values()):
+                    break
+            pump(1.0)
+            note = (f"{len(p.items)} clip identified, {len(p.tiles)} thumbnail; Open-in-Clips "
+                    f"{'off' if not p.open_in_clips else 'ON'}")
+            if not p.items or p.open_in_clips:
+                errors.append("identify / open-in-clips")
+        pump(0.5)
+        shell.ctx.shutdown()
+    except Exception as e:  # noqa: BLE001
+        errors.append(str(e))
+    print(f"{name} alone: {'OK' if not errors else 'FAILED'} - {note}", flush=True)
+    for e in errors:
+        print("      " + e.replace(chr(10), chr(10) + "      "), flush=True)
+    os._exit(1 if errors else 0)
 
 
 def main():
@@ -238,6 +254,8 @@ def main():
         from media_kit.sorter import sort_tab
         rc |= 1 if sort_tab.selftest(ff) else 0
         sys.exit(rc if support else 1)
+    if "--uitest-one" in sys.argv:          # one plugin alone (started by --uitest-each)
+        uitest_one(sys.argv[sys.argv.index("--uitest-one") + 1])
     if "--uitest-each" in sys.argv:         # used by the build: every plugin on its own
         sys.exit(uitest_each())
     if "--uitest" in sys.argv:              # used by the build: open every tab and use the Sort tab
