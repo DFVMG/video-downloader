@@ -27,6 +27,12 @@ jobs:
           - runner: macos-26           # Apple Silicon, newer image (backup)
             arch: arm64
             name: arm64-b
+          - runner: macos-15           # Apple Silicon, older image (backup)
+            arch: arm64
+            name: arm64-c
+          - runner: macos-14           # Apple Silicon, oldest image (backup)
+            arch: arm64
+            name: arm64-d
           - runner: macos-15-intel     # Intel (backup; runs on Apple chips via Rosetta)
             arch: intel
             name: intel
@@ -268,7 +274,7 @@ jobs:
           set -euo pipefail
           ls -R dl || true
           SRC=""
-          for n in arm64 arm64-b arm64-c intel; do
+          for n in arm64 arm64-b arm64-c arm64-d intel; do
             if [ -f "dl/mac-$n/Video-Downloader-Mac.zip" ]; then SRC=$n; break; fi
           done
           if [ -z "$SRC" ]; then echo "No Mac build finished - GitHub had no Mac available. Push again later."; exit 1; fi
