@@ -30,9 +30,6 @@ jobs:
           - runner: macos-15           # Apple Silicon, older image (backup)
             arch: arm64
             name: arm64-c
-          - runner: macos-14           # Apple Silicon, oldest image (backup)
-            arch: arm64
-            name: arm64-d
           - runner: macos-15-intel     # Intel (backup; runs on Apple chips via Rosetta)
             arch: intel
             name: intel
