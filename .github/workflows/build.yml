@@ -212,6 +212,12 @@ jobs:
         run: |
           "dist/#1 Video App.app/Contents/MacOS/#1 Video App" --test-converter
 
+      - name: Upscaler test (Upscale plugin alone, practice files)
+        continue-on-error: true          # reports problems without blocking the release
+        timeout-minutes: 25
+        run: |
+          "dist/#1 Video App.app/Contents/MacOS/#1 Video App" --test-upscaler
+
       - name: Smoke test (app opens and stays open)
         run: |
           "dist/#1 Video App.app/Contents/MacOS/#1 Video App" &

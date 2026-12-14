@@ -11,6 +11,7 @@ Command-line modes used by the build:
     --uitest-each            open each plugin ALONE in its own window and exercise it
     --test-downloader        the Videos plugin alone, downloading from a practice website
     --test-converter         the Convert plugin alone, converting practice files
+    --test-upscaler          the Upscale plugin alone, upscaling practice files
     --only NAME[,NAME]       run just those plugins (used by the Plugins menu's
                              "Open by itself"; keeps its own separate settings)
 """
@@ -264,6 +265,9 @@ def main():
             if k in times:
                 print(f"convert benchmark - {k:6}: {times[k]:.2f} s", flush=True)
         os._exit(0)
+    if "--test-upscaler" in sys.argv:       # the Upscale plugin alone, with practice files
+        from media_kit.upscaler import e2e_test as up_test
+        os._exit(up_test.run(APP_TITLE))
     if "--test-converter" in sys.argv:      # the Convert plugin alone, with practice files
         from media_kit.converter import e2e_test as conv_test
         os._exit(conv_test.run(APP_TITLE))
