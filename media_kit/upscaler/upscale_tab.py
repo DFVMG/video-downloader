@@ -551,17 +551,18 @@ class UpscaleTab:
         # --- the two main buttons, always at the top ---
         act = ttk.Frame(f)
         act.grid(row=0, column=0, sticky="ew", padx=10, pady=(10, 4))
-        act.columnconfigure(3, weight=1)
-        ttk.Button(act, text="📂  Choose clip…", command=self._add_files, width=16).grid(row=0, column=0)
+        act.columnconfigure(4, weight=1)
+        ttk.Button(act, text="📂  Choose clips…", command=self._add_files, width=16).grid(row=0, column=0)
+        ttk.Button(act, text="Add folder…", command=self._add_folder).grid(row=0, column=1, padx=(6, 0))
         self.start_btn = ttk.Button(act, text="▶  Start", command=self._start, width=12)
-        self.start_btn.grid(row=0, column=1, padx=(8, 0))
+        self.start_btn.grid(row=0, column=2, padx=(8, 0))
         self.cancel_btn = ttk.Button(act, text="Cancel", command=self._cancel, state="disabled")
-        self.cancel_btn.grid(row=0, column=2, padx=(6, 0))
+        self.cancel_btn.grid(row=0, column=3, padx=(6, 0))
         self.progress = ttk.Progressbar(act, maximum=100)
-        self.progress.grid(row=0, column=3, sticky="ew", padx=(12, 0))
-        self.status_var = tk.StringVar(value="Click 'Choose clip…', pick a size, then click Start.")
+        self.progress.grid(row=0, column=4, sticky="ew", padx=(12, 0))
+        self.status_var = tk.StringVar(value="Click 'Choose clips…' (⌘-click to pick several) or 'Add folder…', pick a size, then click Start.")
         ttk.Label(act, textvariable=self.status_var, foreground="#444").grid(
-            row=1, column=0, columnspan=4, sticky="w", pady=(6, 0))
+            row=1, column=0, columnspan=5, sticky="w", pady=(6, 0))
 
         # --- chosen clips ---
         top = ttk.Frame(f)
@@ -679,7 +680,22 @@ class UpscaleTab:
     def _add_files(self):
         # No file-type filter: on macOS a long type list can grey out every file.
         # Anything that isn't a video is skipped after choosing.
-        paths = filedialog.askopenfilenames(title="Choose clips to upscale")
+        paths = filedialog.askopenfilenames(
+            title="Choose clips to upscale (⌘-click to pick several, ⌘A for all)")
+        self.add_paths(paths)
+
+    def _add_folder(self):
+        """Add every video in a folder (and, if wanted, its subfolders)."""
+        from media_kit.core.tools import list_media, has_media_subfolders
+        folder = filedialog.askdirectory(title="Choose a folder of clips to upscale")
+        if not folder:
+            return
+        deep = has_media_subfolders(folder, audio=False) and messagebox.askyesno(
+            "Upscale", "This folder has subfolders with clips in them too.\n\nInclude the subfolders?")
+        paths = list_media(folder, deep, audio=False)
+        if not paths:
+            messagebox.showinfo("Upscale", "No video files in that folder.")
+            return
         self.add_paths(paths)
 
     def add_paths(self, paths):
@@ -781,7 +797,7 @@ class UpscaleTab:
         items = [(iid, self.files[iid]) for iid in self.tree.get_children()
                  if iid in self.files and self.files[iid]["info"].get("has_video")]
         if not items:
-            messagebox.showinfo("Upscale", "Click 'Choose clip…' first to pick the video to upscale.")
+            messagebox.showinfo("Upscale", "Click 'Choose clips…' or 'Add folder…' first to pick what to upscale.")
             return
         job = self._job()
         self.cancel = False

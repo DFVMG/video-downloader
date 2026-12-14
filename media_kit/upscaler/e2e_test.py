@@ -259,6 +259,29 @@ def run(app_title: str) -> int:
         return ok, f"{os.path.basename(outs1[0] or '')} / {os.path.basename(outs2[0] or '')}"
     check("never overwrites an earlier result", t_names)
 
+    def t_folder():
+        fold = os.path.join(d, "folder pick")
+        os.makedirs(os.path.join(fold, "sub"))
+        for name in ("a.mp4", "b.mov", "song.m4a"):
+            shutil.copy(small if name != "song.m4a" else song, os.path.join(fold, name))
+        shutil.copy(small, os.path.join(fold, "sub", "c.mp4"))
+        real_dir, real_ask = u.filedialog.askdirectory, u.messagebox.askyesno
+        got = {}
+        try:
+            u.filedialog.askdirectory = lambda **k: fold
+            for answer in (False, True):
+                u.messagebox.askyesno = lambda *a, ans=answer, **k: ans
+                tab._clear()
+                tab._add_folder()
+                pump(0.3)
+                got[answer] = sorted(os.path.basename(r["path"]) for r in tab.files.values())
+        finally:
+            u.filedialog.askdirectory, u.messagebox.askyesno = real_dir, real_ask
+            tab._clear()
+        ok = got[False] == ["a.mp4", "b.mov"] and got[True] == ["a.mp4", "b.mov", "c.mp4"]
+        return ok, f"folder only: {got[False]}; with subfolders: {got[True]} (the song is left out)"
+    check("Add folder (with and without subfolders)", t_folder)
+
     pump(0.5)
     if errors:
         results.append(("no errors in the window", False, errors[0][-300:]))

@@ -313,6 +313,29 @@ def run(app_title: str) -> int:
         return ok, f"{rows[0][0]}; {v.get('width')}x{v.get('height')}"
     check("animated GIF", t_gif)
 
+    def t_folder():
+        fold = os.path.join(work, "folder pick")
+        os.makedirs(os.path.join(fold, "sub"))
+        for name in ("a.mp4", "b.webm", "c.m4a", "notes.txt", "d.mp4.part"):
+            shutil.copy(normal if name != "notes.txt" else srt, os.path.join(fold, name))
+        shutil.copy(normal, os.path.join(fold, "sub", "e.mp4"))
+        real_dir, real_ask = ct.filedialog.askdirectory, ct.messagebox.askyesno
+        counts = {}
+        try:
+            ct.filedialog.askdirectory = lambda **k: fold
+            for answer in (False, True):
+                ct.messagebox.askyesno = lambda *a, ans=answer, **k: ans
+                tab._clear()
+                tab._add_folder()
+                pump(0.3)
+                counts[answer] = sorted(os.path.basename(p) for p in tab.files.values())
+        finally:
+            ct.filedialog.askdirectory, ct.messagebox.askyesno = real_dir, real_ask
+            tab._clear()
+        ok = counts[False] == ["a.mp4", "b.webm", "c.m4a"] and counts[True] == ["a.mp4", "b.webm", "c.m4a", "e.mp4"]
+        return ok, f"folder only: {counts[False]}; with subfolders: {counts[True]} (notes.txt and a .part skipped)"
+    check("Add folder (with and without subfolders)", t_folder)
+
     pump(0.5)
     if errors:
         results.append(("no errors in the window", False, errors[0][-300:]))

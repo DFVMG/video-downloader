@@ -637,8 +637,11 @@ class ConvertTab:
         fb = ttk.Frame(f)
         fb.grid(row=1, column=0, columnspan=4, sticky="ew", padx=10)
         ttk.Button(fb, text="Add files…", command=self._add_files).pack(side="left")
+        ttk.Button(fb, text="Add folder…", command=self._add_folder).pack(side="left", padx=(6, 0))
         ttk.Button(fb, text="Remove", command=self._remove).pack(side="left", padx=8)
         ttk.Button(fb, text="Clear list", command=self._clear).pack(side="left")
+        ttk.Label(fb, text="Tip: in the file window, ⌘-click to pick several or ⌘A for all",
+                  foreground="#777").pack(side="left", padx=(12, 0))
 
         # Containers grouped: video formats, picture formats, audio formats
         self.container_keys = list(CONTAINERS)
@@ -804,7 +807,22 @@ class ConvertTab:
 
     # ----- file list -----
     def _add_files(self):
-        self.add_paths(filedialog.askopenfilenames(title="Choose files to convert"))
+        self.add_paths(filedialog.askopenfilenames(
+            title="Choose files to convert (⌘-click to pick several, ⌘A for all)"))
+
+    def _add_folder(self):
+        """Add every video and audio file in a folder (and, if wanted, its subfolders)."""
+        from media_kit.core.tools import list_media, has_media_subfolders
+        folder = filedialog.askdirectory(title="Choose a folder of clips to convert")
+        if not folder:
+            return
+        deep = has_media_subfolders(folder) and messagebox.askyesno(
+            "Convert", "This folder has subfolders with clips in them too.\n\nInclude the subfolders?")
+        paths = list_media(folder, deep)
+        if not paths:
+            messagebox.showinfo("Convert", "No video or audio files in that folder.")
+            return
+        self.add_paths(paths)
 
     def add_paths(self, paths):
         """Add files to the conversion list (used by the Clips tab's Convert button)."""

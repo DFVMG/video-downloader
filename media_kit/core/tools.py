@@ -172,3 +172,35 @@ def tune_in_background(ffmpeg: str | None, load_setting, save_setting, delay: fl
         apply_tuning(choice)
         save_setting("convert_tuning", choice)
     threading.Thread(target=work, daemon=True).start()
+
+
+# --- Finding media files in a folder -----------------------------------------
+VIDEO_EXT = {".mp4", ".mkv", ".webm", ".mov", ".m4v", ".avi", ".ts", ".mts", ".m2ts", ".mpg", ".mpeg",
+             ".m2v", ".vob", ".flv", ".f4v", ".wmv", ".asf", ".ogv", ".3gp", ".3g2", ".gif", ".apng",
+             ".webp", ".mxf", ".dv", ".divx", ".rm", ".rmvb", ".mod", ".tod", ".y4m", ".nut"}
+AUDIO_EXT = {".mp3", ".m4a", ".m4b", ".aac", ".flac", ".wav", ".aiff", ".aif", ".caf", ".ogg", ".oga",
+             ".opus", ".wma", ".ac3", ".eac3", ".dts", ".mp2", ".wv", ".mka", ".spx", ".ape", ".amr",
+             ".au", ".tta"}
+
+
+def list_media(folder: str, recursive: bool = False, audio: bool = True) -> list[str]:
+    """Video (and audio) files in a folder, in name order; skips hidden files and the
+    pieces of unfinished downloads."""
+    exts = VIDEO_EXT | (AUDIO_EXT if audio else set())
+    out = []
+    for dirpath, dirnames, filenames in os.walk(folder):
+        dirnames[:] = sorted(d for d in dirnames if not d.startswith(".")) if recursive else []
+        for n in sorted(filenames, key=str.lower):
+            if n.startswith(".") or ".part" in n or n.endswith(".ytdl"):
+                continue
+            if os.path.splitext(n)[1].lower() in exts:
+                out.append(os.path.join(dirpath, n))
+    return out
+
+
+def has_media_subfolders(folder: str, audio: bool = True) -> bool:
+    try:
+        subs = [e.path for e in os.scandir(folder) if e.is_dir() and not e.name.startswith(".")]
+    except OSError:
+        return False
+    return any(list_media(s, True, audio) for s in subs)
