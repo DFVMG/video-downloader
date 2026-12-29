@@ -80,14 +80,16 @@ cmd_notarize() {
   codesign --force --timestamp --sign "$ID" "$DMG"
   # Apple checks it (usually 2-10 minutes)
   echo "$NOTARY_KEY_P8" > "$RUNNER_TEMP/notary.p8"
+  # Team keys need the Issuer ID; individual keys don't have one
+  ISS=(); [ -n "$(printf '%s' "${NOTARY_ISSUER_ID:-}" | tr -d '[:space:]')" ] && ISS=(--issuer "$(printf '%s' "$NOTARY_ISSUER_ID" | tr -d '[:space:]')")
   xcrun notarytool submit "$DMG" --key "$RUNNER_TEMP/notary.p8" \
-    --key-id "$NOTARY_KEY_ID" --issuer "$NOTARY_ISSUER_ID" --wait --timeout 40m \
+    --key-id "$(printf '%s' "$NOTARY_KEY_ID" | tr -d '[:space:]')" ${ISS[@]+"${ISS[@]}"} --wait --timeout 40m \
     --output-format json | tee "$RUNNER_TEMP/notary.json"
   rm -f "$RUNNER_TEMP/notary.p8"
   grep -q '"status" *: *"Accepted"' "$RUNNER_TEMP/notary.json" || {
     sub="$(sed -n 's/.*"id" *: *"\([^"]*\)".*/\1/p' "$RUNNER_TEMP/notary.json" | head -1)"
     echo "$NOTARY_KEY_P8" > "$RUNNER_TEMP/notary.p8"
-    xcrun notarytool log "$sub" --key "$RUNNER_TEMP/notary.p8" --key-id "$NOTARY_KEY_ID" --issuer "$NOTARY_ISSUER_ID" || true
+    xcrun notarytool log "$sub" --key "$RUNNER_TEMP/notary.p8" --key-id "$(printf '%s' "$NOTARY_KEY_ID" | tr -d '[:space:]')" ${ISS[@]+"${ISS[@]}"} || true
     rm -f "$RUNNER_TEMP/notary.p8"
     echo "Apple did not accept the app"; exit 1; }
   # Attach Apple's approval to both, so they open without warnings even offline
