@@ -34,7 +34,10 @@ jobs:
             arch: intel
             name: intel
     runs-on: ${{ matrix.runner }}
-    timeout-minutes: 45
+    timeout-minutes: 75
+    env:
+      # Apple signing turns on by itself once these secrets are added to the repo
+      HAS_SIGNING: ${{ secrets.MACOS_CERT_P12 != '' && secrets.NOTARY_KEY_P8 != '' }}
     steps:
       - uses: actions/checkout@v4
 
@@ -185,6 +188,13 @@ jobs:
             video_app.py
           codesign --force --deep --sign - "dist/#1 Video App.app"
 
+      - name: Sign with the Apple Developer ID (when set up)
+        if: env.HAS_SIGNING == 'true'
+        env:
+          MACOS_CERT_P12: ${{ secrets.MACOS_CERT_P12 }}
+          MACOS_CERT_PASSWORD: ${{ secrets.MACOS_CERT_PASSWORD }}
+        run: packaging/sign_and_notarize.sh sign "dist/#1 Video App.app"
+
       - name: Self-test inside the packaged app
         run: |
           "dist/#1 Video App.app/Contents/MacOS/#1 Video App" --selftest --youtube
@@ -244,6 +254,16 @@ jobs:
           app = u.download_and_verify(rel); print('verified OK:', app)
           "
 
+      - name: Notarize with Apple and make the installer (when set up)
+        if: env.HAS_SIGNING == 'true'
+        env:
+          MACOS_CERT_P12: ${{ secrets.MACOS_CERT_P12 }}
+          MACOS_CERT_PASSWORD: ${{ secrets.MACOS_CERT_PASSWORD }}
+          NOTARY_KEY_P8: ${{ secrets.NOTARY_KEY_P8 }}
+          NOTARY_KEY_ID: ${{ secrets.NOTARY_KEY_ID }}
+          NOTARY_ISSUER_ID: ${{ secrets.NOTARY_ISSUER_ID }}
+        run: packaging/sign_and_notarize.sh notarize "dist/#1 Video App.app" "1-Video-App.dmg"
+
       - name: Package
         run: |
           ditto -c -k --keepParent "dist/#1 Video App.app" "Video-Downloader-Mac.zip"
@@ -254,7 +274,9 @@ jobs:
           name: mac-${{ matrix.name }}
           path: |
             Video-Downloader-Mac.zip
+            1-Video-App.dmg
             codec-test-results-${{ matrix.name }}.txt
+          if-no-files-found: warn
 
   release:
     # Publishes whichever Mac build finished (prefers Apple Silicon).
@@ -276,6 +298,10 @@ jobs:
           done
           if [ -z "$SRC" ]; then echo "No Mac build finished - GitHub had no Mac available. Push again later."; exit 1; fi
           cp "dl/mac-$SRC/Video-Downloader-Mac.zip" Video-Downloader-Mac.zip
+          if [ -f "dl/mac-$SRC/1-Video-App.dmg" ]; then
+            cp "dl/mac-$SRC/1-Video-App.dmg" 1-Video-App.dmg
+            echo "signed=yes" >> "$GITHUB_OUTPUT"
+          fi
           cp "dl/mac-$SRC/codec-test-results-$SRC.txt" codec-test-results.txt
           if [ "$SRC" != intel ]; then
             echo "note=Native Apple Silicon build (M1 and newer)." >> "$GITHUB_OUTPUT"
@@ -294,14 +320,12 @@ jobs:
           make_latest: ${{ github.ref_name == 'main' }}
           files: |
             Video-Downloader-Mac.zip
+            1-Video-App.dmg
             codec-test-results.txt
           body: |
-            **Install:** download `Video-Downloader-Mac.zip`, double-click it, and drag
-            **#1 Video App** into your Applications folder.
+            ${{ steps.pick.outputs.signed == 'yes' && '**Install:** download `1-Video-App.dmg`, open it, and drag **#1 Video App** onto the Applications folder. It is signed and checked by Apple, so it opens normally - no security warnings.' || '**Install:** download `Video-Downloader-Mac.zip`, double-click it, and drag **#1 Video App** into your Applications folder. **First launch:** macOS will say it cannot verify the app. Click **Done**, then go to System Settings → Privacy & Security, scroll down, and click **Open Anyway**. You only need to do this once.' }}
 
-            **First launch:** macOS will say it can't verify the app. Click **Done**, then go to
-            System Settings → Privacy & Security, scroll down, and click **Open Anyway**.
-            You only need to do this once - after that, use **Check for app update** in the app.
+            After that, use **Check for app update** in the app.
 
             ${{ steps.pick.outputs.note }} ffmpeg is built in, and the download engine updates itself.
 
