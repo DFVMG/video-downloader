@@ -23,23 +23,29 @@ identity() {
 setup_keychain() {
   [ -f "$KC" ] && return 0
   local pw; pw="$(uuidgen)"
-  MACOS_CERT_PASSWORD="$(printf '%s' "$MACOS_CERT_PASSWORD" | tr -d '[:space:]')"
-  # The secret should be one long base64 line. If extra words got pasted around it,
-  # use the longest unbroken chunk; otherwise just drop stray spaces/line breaks.
-  local b64
-  b64="$(printf '%s' "$MACOS_CERT_P12" | tr -s '[:space:]' '\n' | awk '{ if (length($0) > length(m)) m = $0 } END { print m }')"
-  if ! printf '%s' "$b64" | base64 --decode > "$RUNNER_TEMP/cert.p12" 2>/dev/null || [ ! -s "$RUNNER_TEMP/cert.p12" ]; then
-    b64="$(printf '%s' "$MACOS_CERT_P12" | tr -d '[:space:]')"
-    printf '%s' "$b64" | base64 --decode > "$RUNNER_TEMP/cert.p12" || {
-      echo "MACOS_CERT_P12 isn't valid. Length after cleanup: $(printf '%s' "$b64" | wc -c) (should be 4436). Longest piece: $(printf '%s' "$MACOS_CERT_P12" | tr -s '[:space:]' '\n' | awk '{print length($0)}' | sort -n | tail -3 | tr '\n' ' ')"; exit 1; }
-  fi
+  # The pasted secrets may carry extra text. Try the likely clean values and keep
+  # the first certificate/password pair that actually opens.
+  local all; all="$(printf '%s' "$MACOS_CERT_P12" | tr -d '[:space:]')"
+  local certs=() pws=() c p ok=""
+  certs+=("$(printf '%s' "$MACOS_CERT_P12" | tr -s '[:space:]' '\n' | awk '{ if (length($0) > length(m)) m = $0 } END { print m }')")
+  certs+=("$all")
+  # our certificate is 4436 base64 characters starting "MII"
+  local tail="${all#*MII}"; [ "$tail" != "$all" ] && certs+=("MII${tail:0:4433}")
+  pws+=("$(printf '%s' "$MACOS_CERT_PASSWORD" | tr -d '[:space:]')")
+  for h in $(printf '%s %s' "$MACOS_CERT_PASSWORD" "$MACOS_CERT_P12" | grep -oE '[0-9a-f]{32}' | sort -u); do pws+=("$h"); done
   security create-keychain -p "$pw" "$KC"
   security set-keychain-settings -lut 21600 "$KC"
   security unlock-keychain -p "$pw" "$KC"
-  security import "$RUNNER_TEMP/cert.p12" -k "$KC" -P "$MACOS_CERT_PASSWORD" -T /usr/bin/codesign
+  for c in "${certs[@]}"; do
+    printf '%s' "$c" | base64 --decode > "$RUNNER_TEMP/cert.p12" 2>/dev/null || continue
+    for p in "${pws[@]}"; do
+      if security import "$RUNNER_TEMP/cert.p12" -k "$KC" -P "$p" -T /usr/bin/codesign >/dev/null 2>&1; then ok=1; break 2; fi
+    done
+  done
+  rm -f "$RUNNER_TEMP/cert.p12"
+  [ -n "$ok" ] || { echo "Couldn't open the certificate with the saved password. Re-paste MACOS_CERT_P12 and MACOS_CERT_PASSWORD exactly as in the text file. (cert pieces tried: ${#certs[@]}, passwords tried: ${#pws[@]}, cleaned cert length: ${#all})"; exit 1; }
   security set-key-partition-list -S apple-tool:,apple: -s -k "$pw" "$KC" >/dev/null
   security list-keychains -d user -s "$KC" $(security list-keychains -d user | tr -d '"')
-  rm -f "$RUNNER_TEMP/cert.p12"
 }
 
 sign_one() {
