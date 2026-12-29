@@ -17,7 +17,8 @@ ENT="$HERE/entitlements.plist"
 KC="$RUNNER_TEMP/signing.keychain-db"
 
 identity() {
-  security find-identity -v -p codesigning "$KC" | sed -n 's/.*"\(Developer ID Application:[^"]*\)".*/\1/p' | head -1
+  # the certificate's fingerprint, so a copy in the login keychain can't make it ambiguous
+  security find-identity -v -p codesigning "$KC" | awk '/Developer ID Application:/ {print $2; exit}'
 }
 
 setup_keychain() {
@@ -49,7 +50,7 @@ setup_keychain() {
 }
 
 sign_one() {
-  codesign --force --timestamp --options runtime --entitlements "$ENT" --sign "$ID" "$1"
+  codesign --force --timestamp --options runtime --entitlements "$ENT" --keychain "$KC" --sign "$ID" "$1"
 }
 
 cmd_sign() {
@@ -57,7 +58,7 @@ cmd_sign() {
   setup_keychain
   ID="$(identity)"
   [ -n "$ID" ] || { echo "No 'Developer ID Application' certificate found in the .p12"; exit 1; }
-  echo "Signing with: $ID"
+  echo "Signing with: $(security find-identity -v -p codesigning "$KC" | grep -o '"Developer ID Application:[^"]*"' | head -1) [$ID]"
   # Inside out: every program/library first, then frameworks, then the app itself
   while IFS= read -r -d '' f; do
     if file -b "$f" | grep -q "Mach-O"; then sign_one "$f"; fi
@@ -77,7 +78,7 @@ cmd_notarize() {
   ditto "$APP" "$STAGE/$(basename "$APP")"
   ln -s /Applications "$STAGE/Applications"
   hdiutil create -volname "#1 Video App" -srcfolder "$STAGE" -ov -format UDZO "$DMG"
-  codesign --force --timestamp --sign "$ID" "$DMG"
+  codesign --force --timestamp --keychain "$KC" --sign "$ID" "$DMG"
   # Apple checks it (usually 2-10 minutes)
   echo "$NOTARY_KEY_P8" > "$RUNNER_TEMP/notary.p8"
   # Team keys need the Issuer ID; individual keys don't have one
