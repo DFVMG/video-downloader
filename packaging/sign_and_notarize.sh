@@ -23,7 +23,9 @@ identity() {
 setup_keychain() {
   [ -f "$KC" ] && return 0
   local pw; pw="$(uuidgen)"
-  echo "$MACOS_CERT_P12" | base64 --decode > "$RUNNER_TEMP/cert.p12"
+  # tolerate spaces/line breaks picked up when the secret was pasted
+  printf '%s' "$MACOS_CERT_P12" | tr -d '[:space:]' | base64 --decode > "$RUNNER_TEMP/cert.p12" || {
+    echo "MACOS_CERT_P12 isn't valid - it looks cut short or changed. Length after cleanup: $(printf '%s' "$MACOS_CERT_P12" | tr -d '[:space:]' | wc -c) (should be 4436)"; exit 1; }
   security create-keychain -p "$pw" "$KC"
   security set-keychain-settings -lut 21600 "$KC"
   security unlock-keychain -p "$pw" "$KC"
